@@ -54,6 +54,16 @@ METRICS = (
 PAIRED = ("ttft_p50_ms", "ttft_p95_ms", "e2e_p50_ms", "e2e_p95_ms", "output_tokens_per_s", "prefilled_tokens")
 
 
+BENCH_POOL_PAGES = 2048  # 1 GiB of KV for Llama 3.2 1B: the pool before "auto" became the default
+
+
+def base_pool_pages(engine: Any) -> int:
+    """The KV pool a benchmark scales from. Benchmarks need the same pool in every run, so a base
+    config that leaves num_pages "auto" (the server's default since Day 59, sized from the free
+    memory) gets the fixed pool every earlier result used."""
+    return BENCH_POOL_PAGES if engine.num_pages == "auto" else int(engine.num_pages)
+
+
 def run_config(base: dict[str, Any], *, prefix_caching: bool, pool_fraction: float, burst: bool,
                requests: int, port: int) -> dict[str, Any]:
     """The server config of one run: the base config with prefix caching on or off and its KV pool
@@ -63,7 +73,7 @@ def run_config(base: dict[str, Any], *, prefix_caching: bool, pool_fraction: flo
     cfg = copy.deepcopy(base)
     engine = cfg.setdefault("engine", {})
     engine["prefix_caching"] = prefix_caching
-    engine["num_pages"] = max(1, round(engine_base.num_pages * pool_fraction))
+    engine["num_pages"] = max(1, round(base_pool_pages(engine_base) * pool_fraction))
     if burst:
         engine["queue_timeout_ms"] = 0
         engine["max_queue"] = max(engine_base.max_queue, requests)
@@ -367,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
     total = total_rounds * len(profiles) * len(modes) * len(VARIANTS)
     meta: dict[str, Any] = {
         "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "git_commit": compare._git_commit(),
-        "config": str(args.config), "base_pages": base_cfg.engine.num_pages, "model": model, "gpu": None,
+        "config": str(args.config), "base_pages": base_pool_pages(base_cfg.engine), "model": model, "gpu": None,
         "profiles": profiles, "modes": modes, "variants": list(VARIANTS), "pool_fraction": POOL_FRACTION,
         "warmup_rounds": args.warmup_rounds, "measured_rounds": args.rounds,
         "seeds": [args.seed + r for r in range(total_rounds)], "requests_override": args.requests,

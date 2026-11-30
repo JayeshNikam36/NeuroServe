@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -9,6 +10,8 @@ from typing import Any, Protocol
 from ..tokenizer import ChatTokenizer
 from .config import ServerConfig
 from .logging_setup import request_id_var
+
+logger = logging.getLogger("neuroserve.server")
 
 
 class EngineOutput(Protocol):
@@ -50,6 +53,8 @@ class GenerationEngine(Protocol):
     def kv_stats(self) -> dict[str, Any]: ...
 
     def memory(self) -> dict[str, Any]: ...
+
+    def vram_budget(self) -> dict[str, Any]: ...
 
     def stats(self) -> dict[str, Any]: ...
 
@@ -151,7 +156,8 @@ class EngineService:
         engine = Engine(
             str(config.model.weights_dir),
             max_prompt_tokens=e.max_prompt_tokens,
-            num_pages=e.num_pages,
+            num_pages=0 if e.num_pages == "auto" else e.num_pages,
+            vram_headroom_mib=e.vram_headroom_mib,
             max_batch=e.max_batch,
             max_batch_tokens=e.max_batch_tokens,
             prefill_chunk_tokens=e.prefill_chunk_tokens,
@@ -167,6 +173,8 @@ class EngineService:
             prefix_caching=e.prefix_caching,
             kv_admission=e.kv_admission,
         )
+        for line in engine.vram_budget()["table"].rstrip().splitlines():
+            logger.info("%s", line)  # the VRAM budget table (docs/gpu-memory.md)
         tokenizer = ChatTokenizer(config.model.tokenizer_dir)
         return cls(config, engine, tokenizer, device_info(e.device_index)["name"])
 
@@ -227,6 +235,28 @@ class EngineService:
             "preemptions": stats["preemptions"],
             "policy": stats["policy"],
             "gpu_memory": self.memory_summary(),
+            "vram_budget": self.vram_budget_summary(),
+        }
+
+    def vram_budget_summary(self) -> dict[str, Any]:
+        """What startup measured and the KV pool it chose, in MiB (docs/gpu-memory.md, Day 59)."""
+        b = self._engine.vram_budget()
+
+        def mib(n: int) -> float:
+            return round(n / 1048576, 1)
+
+        return {
+            "kv_pool": "auto" if b["auto_sized"] else "configured",
+            "device_total_mib": mib(b["device_total_bytes"]),
+            "free_at_start_mib": mib(b["free_at_start_bytes"]),
+            "weights_mib": mib(b["weights_bytes"]),
+            "workspace_mib": mib(b["workspace_bytes"]),
+            "free_before_kv_mib": mib(b["free_before_kv_bytes"]),
+            "headroom_mib": mib(b["headroom_bytes"]),
+            "kv_mib": mib(b["kv_bytes"]),
+            "kv_pages": b["kv_pages"],
+            "kv_tokens": b["kv_pages"] * b["tokens_per_page"],
+            "free_after_kv_mib": mib(b["free_after_kv_bytes"]),
         }
 
     def memory_summary(self) -> dict[str, Any]:

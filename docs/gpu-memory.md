@@ -66,6 +66,40 @@ the cuBLAS and kernel libraries loaded on the device, and whatever other process
 the display) hold. That is the figure a VRAM budget (Day 59) has to leave as headroom rather than
 assume; it is measured here, not estimated.
 
+## The VRAM budget (Day 59)
+
+At startup the backend loads everything else first (the model, the decode batch state, the
+batched-prefill scratch), then measures the free memory and sizes the KV pool from it:
+
+    pages = (free memory before the pool - headroom) / page bytes - 1     (the pad page)
+
+- **`engine.num_pages: auto`** (the server's default; `num_pages=0` in `Engine` and
+  `CudaLlmEngineConfig`) uses that. A number keeps a fixed pool, as `configs/dev.yaml` does so
+  benchmarks compare from day to day; for the same reason the A/B and stress benchmarks scale from
+  a fixed 2,048-page pool when their base config leaves `auto` (`prefix_ab.base_pool_pages`).
+- **`engine.vram_headroom_mib`** (default 512) is left free on purpose: the CUDA Graph buffers and
+  cuBLAS workspace made on the first decode (about 10 MiB), cuBLAS's other lazy allocations, the
+  memory pool's growth, and other processes on the GPU. It is checked in both modes: a fixed pool
+  that would not leave it is refused before the engine is called, and so is an automatic pool that
+  could not hold one full sequence (`max_pages_per_sequence` pages).
+- **What startup measured and chose** is `vram_budget` in `GET /v1/runtime/state` (MiB),
+  `Engine.vram_budget()` (bytes, and the table), `CudaLlmEngineBackend::vram_budget()`; the server
+  logs it as a table:
+
+      VRAM budget (KV pool sized from the free memory)
+        device total                   6140 MiB
+        free at start                  ...
+        weights                        2357 MiB
+        model and engine workspace     ...
+        free before the KV pool        ...
+        headroom                       512 MiB
+        KV pool                        ... (N pages of 16 tokens = 16N tokens)
+        free after the KV pool         ...
+
+The headroom matters because the device's used memory includes more than a gigabyte that is
+nobody's in the ledger (Day 58): it is already gone when the free memory is measured, so the
+headroom only has to cover what is allocated after startup.
+
 ## Tests
 
 `tests/unit/test_memory_ledger.cpp` (the counting, on the CPU: owners, sources, items by label,

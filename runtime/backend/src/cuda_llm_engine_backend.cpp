@@ -31,7 +31,6 @@ namespace fs = std::filesystem;
 
 constexpr std::size_t kMiB = std::size_t{1} << 20;
 // Room for prefill scratch, logits, cuBLAS workspace and fragmentation.
-constexpr std::size_t kVramHeadroomBytes = 512 * kMiB;
 
 void validate_config(const CudaLlmEngineConfig& c) {
     const fs::path dir(c.model_dir);
@@ -43,8 +42,9 @@ void validate_config(const CudaLlmEngineConfig& c) {
     if (c.page_size_tokens != 16) {
         throw std::invalid_argument("page_size_tokens must be 16 (the fast decode kernel is specialised to 16-token pages)");
     }
-    if (c.num_pages <= 0 || c.max_batch <= 0 || c.max_pages_per_sequence <= 0 || c.max_prompt_tokens <= 0) {
-        throw std::invalid_argument("num_pages, max_batch, max_pages_per_sequence and max_prompt_tokens must be positive");
+    if (c.num_pages < 0 || c.max_batch <= 0 || c.max_pages_per_sequence <= 0 || c.max_prompt_tokens <= 0) {
+        throw std::invalid_argument(
+            "max_batch, max_pages_per_sequence and max_prompt_tokens must be positive, num_pages 0 (auto) or more");
     }
     if (c.max_prompt_tokens > c.max_pages_per_sequence * c.page_size_tokens) {
         throw std::invalid_argument("max_prompt_tokens exceeds max_pages_per_sequence * page_size_tokens");
@@ -128,6 +128,7 @@ struct CudaLlmEngineBackend::Impl {
     backend_detail::PrefillBatchScratch prefill_scratch{};  // batched prefill (Day 51)
     bool prefill_scratch_allocated = false;
     std::uint64_t mixed_passes = 0;  // mixed steps run as one forward pass (Day 53)
+    core::VramBudget budget;         // startup's measurements and the KV pool it chose (Day 59)
     // CUDA Graphs for decode (Day 56), made on first use. The KV pool has one page more than the
     // manager knows of: the pad page padding rows write to.
     std::optional<backend_detail::DecodeGraphs> graphs;  // its buffers come from `memory`
@@ -547,18 +548,28 @@ CudaLlmEngineBackend::CudaLlmEngineBackend(const CudaLlmEngineConfig& config)
     const cuda::InitResult init = cuda::initialize_device(config.device_index);
     impl_->memory.emplace(config.device_index, config.memory_release_threshold_bytes);
 
+    // Before the engine is called (it exits on failure): the weights, the configured KV pool (or, in
+    // auto mode, one full sequence) and the headroom must fit what is free now.
     const Model shape{};  // engine defaults describe Llama-3.2-1B
     const std::size_t weights_bytes = fs::file_size(fs::path(config.model_dir) / "weights.bin");
-    const std::size_t kv_bytes = static_cast<std::size_t>(config.num_pages + 1) *  // + the pad page
-                                 static_cast<std::size_t>(config.page_size_tokens) * kv_bytes_per_token(shape);
-    const std::size_t needed = weights_bytes + kv_bytes + kVramHeadroomBytes;
+    const std::size_t page_bytes = static_cast<std::size_t>(config.page_size_tokens) * kv_bytes_per_token(shape);
+    const int planned_pages = config.num_pages > 0 ? config.num_pages : config.max_pages_per_sequence;
+    const std::size_t kv_bytes = static_cast<std::size_t>(planned_pages + 1) * page_bytes;  // + the pad page
+    const std::size_t needed = weights_bytes + kv_bytes + config.vram_headroom_bytes;
     if (needed > init.info.free_mem_bytes) {
         throw std::runtime_error(
             "not enough free GPU memory: need " + std::to_string(needed / kMiB) + " MiB (weights " +
             std::to_string(weights_bytes / kMiB) + " + KV " + std::to_string(kv_bytes / kMiB) +
-            " + headroom " + std::to_string(kVramHeadroomBytes / kMiB) + "), free " +
-            std::to_string(init.info.free_mem_bytes / kMiB) + " MiB; lower num_pages");
+            (config.num_pages > 0 ? "" : " for one full sequence") + " + headroom " +
+            std::to_string(config.vram_headroom_bytes / kMiB) + "), free " +
+            std::to_string(init.info.free_mem_bytes / kMiB) + " MiB; lower num_pages or the headroom");
     }
+    core::VramBudget& budget = impl_->budget;
+    budget.auto_sized = config.num_pages == 0;
+    budget.device_total_bytes = init.info.total_mem_bytes;
+    budget.free_at_start_bytes = init.info.free_mem_bytes;
+    budget.headroom_bytes = config.vram_headroom_bytes;
+    budget.tokens_per_page = config.page_size_tokens;
 
     // The engine allocates inside these calls; what each takes is recorded with its owner
     // (docs/gpu-memory.md). load_model: the weights (exact, from the shapes) and, measured, its
@@ -574,18 +585,6 @@ CudaLlmEngineBackend::CudaLlmEngineBackend(const CudaLlmEngineConfig& config)
         impl_->memory->record_external(MemoryOwner::kWorkspace, taken > weights ? taken - weights : 0,
                                        "model activations, scratch and cuBLAS (cuda-llm-engine, measured)");
     }
-    // One page more than the manager's: the pad page of CUDA-Graph decode (page num_pages, never handed out).
-    impl_->cache.emplace(alloc_paged_cache(impl_->model, config.num_pages + 1, config.page_size_tokens));
-    impl_->memory->record_external(core::MemoryOwner::kKv,
-                                   static_cast<std::size_t>(config.num_pages + 1) *
-                                       static_cast<std::size_t>(config.page_size_tokens) * kv_bytes_per_token(impl_->model),
-                                   "KV pool, K and V of every layer (cuda-llm-engine)");
-    // KVCacheManager decides which block holds what. The engine's allocator is emptied, so a path
-    // that still asked it for a block would stop the process loudly instead of handing out a block
-    // the manager has already given to another sequence.
-    impl_->cache->alloc.free_list.clear();
-    impl_->kv.emplace(core::KvBlockConfig{config.num_pages, config.page_size_tokens, config.max_pages_per_sequence},
-                      impl_->hasher->identity());  // the index is there; prefix_caching decides if it is used
     impl_->prefix_caching = config.prefix_caching;
     impl_->decode_path = config.cuda_graphs ? DecodePath::kGraph : DecodePath::kEager;
     impl_->prefill_chunk = config.max_prompt_tokens;
@@ -597,6 +596,33 @@ CudaLlmEngineBackend::CudaLlmEngineBackend(const CudaLlmEngineConfig& config)
     impl_->prefill_scratch = backend_detail::alloc_prefill_batch_scratch(impl_->model, config.max_batch,
                                                                          config.max_pages_per_sequence, *impl_->memory);
     impl_->prefill_scratch_allocated = true;
+
+    // The KV pool last, so its size can use what the rest left (Day 59, docs/gpu-memory.md).
+    budget.weights_bytes = model_weight_bytes(impl_->model);
+    budget.free_before_kv_bytes = device_free_bytes();
+    budget.workspace_bytes = budget.free_at_start_bytes -
+                             std::min(budget.free_at_start_bytes, budget.free_before_kv_bytes + budget.weights_bytes);
+    budget.page_bytes = static_cast<std::size_t>(config.page_size_tokens) * kv_bytes_per_token(impl_->model);
+    if (budget.auto_sized) {
+        impl_->config.num_pages = core::plan_kv_pool(budget.free_before_kv_bytes, config.vram_headroom_bytes,
+                                                     budget.page_bytes, 1, config.max_pages_per_sequence)
+                                      .pages;
+    }
+    // One page more than the manager's: the pad page of CUDA-Graph decode (page num_pages, never handed out).
+    impl_->cache.emplace(alloc_paged_cache(impl_->model, impl_->config.num_pages + 1, config.page_size_tokens));
+    impl_->memory->record_external(core::MemoryOwner::kKv,
+                                   static_cast<std::size_t>(impl_->config.num_pages + 1) *
+                                       static_cast<std::size_t>(config.page_size_tokens) * kv_bytes_per_token(impl_->model),
+                                   "KV pool, K and V of every layer (cuda-llm-engine)");
+    // KVCacheManager decides which block holds what. The engine's allocator is emptied, so a path
+    // that still asked it for a block would stop the process loudly instead of handing out a block
+    // the manager has already given to another sequence.
+    impl_->cache->alloc.free_list.clear();
+    impl_->kv.emplace(core::KvBlockConfig{impl_->config.num_pages, config.page_size_tokens, config.max_pages_per_sequence},
+                      impl_->hasher->identity());  // the index is there; prefix_caching decides if it is used
+    budget.kv_pages = impl_->config.num_pages;
+    budget.kv_bytes = static_cast<std::size_t>(impl_->config.num_pages + 1) * budget.page_bytes;
+    budget.free_after_kv_bytes = device_free_bytes();
 
     ModelInfo& info = impl_->info;
     info.name = config.model_name;
@@ -783,6 +809,8 @@ CudaLlmEngineBackend::DecodeHostTimes CudaLlmEngineBackend::decode_host_times() 
 }
 
 GpuMemoryManager::Report CudaLlmEngineBackend::memory_report() const { return impl_->memory->report(); }
+
+const core::VramBudget& CudaLlmEngineBackend::vram_budget() const noexcept { return impl_->budget; }
 
 void CudaLlmEngineBackend::reset_decode_host_times() {
     if (impl_->graphs) {

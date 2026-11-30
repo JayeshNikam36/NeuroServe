@@ -8,6 +8,7 @@
 
 #include "neuroserve/backend/gpu_memory.hpp"
 #include "neuroserve/core/inference_backend.hpp"
+#include "neuroserve/core/vram_budget.hpp"
 #include "neuroserve/core/kv_prefix_hash.hpp"
 
 namespace neuroserve {
@@ -18,7 +19,12 @@ struct CudaLlmEngineConfig {
     int device_index = 0;
     int max_prompt_tokens = 512;            // prefill scratch size
     int page_size_tokens = 16;              // must be 16: the fast decode kernel is specialised to it
-    int num_pages = 2048;                   // 2048 pages x 16 tokens x 32 KiB = 1 GiB for Llama-3.2-1B
+    // 2048 pages x 16 tokens x 32 KiB = 1 GiB for Llama-3.2-1B. 0: as many as fit the GPU, from
+    // the free memory measured once the model is loaded, less vram_headroom_bytes (Day 59).
+    int num_pages = 2048;
+    // Left free on purpose (Day 59): the CUDA Graph buffers made on first use, cuBLAS's lazy
+    // allocations, the pool's growth, other processes. Checked in both modes.
+    std::size_t vram_headroom_bytes = std::size_t{512} << 20;
     int max_batch = 8;                      // max sequences per decode_step
     int max_pages_per_sequence = 64;        // 64 x 16 = 1024 tokens per sequence
     // Prefix caching (docs/kv-cache.md): a prompt reuses the full pages of live sequences with the
@@ -118,7 +124,10 @@ public:
     // GPU memory by owner (Day 58, docs/gpu-memory.md): NeuroServe's own allocations through the
     // pool, cuda-llm-engine's recorded with their owners, the device's used memory beside them.
     // Safe from any thread.
-    GpuMemoryManager::Report memory_report() const;  // mixed steps run as one forward pass (Day 53)
+    GpuMemoryManager::Report memory_report() const;
+
+    // What startup measured and decided for the KV pool (Day 59, docs/gpu-memory.md).
+    const core::VramBudget& vram_budget() const noexcept;  // mixed steps run as one forward pass (Day 53)
 
 private:
     struct Impl;                  // holds all engine types; defined only in the .cpp

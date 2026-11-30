@@ -31,6 +31,11 @@ before 1.0, minor versions may change the API.
   packed three ways, match Hugging Face 24/24. Prefill throughput for a burst of 64-token prompts
   1.86x (3,314 -> 6,165 tokens/s).
   `CudaLlmEngineBackend::batched_prefills()` / `batched_prefill_sequences()` count it.
+- VRAM budget at startup (docs/gpu-memory.md): with `engine.num_pages: auto` (the default;
+  `num_pages=0` in `Engine`) the KV pool takes the free memory measured once the model and the
+  other startup buffers are loaded, less `engine.vram_headroom_mib` (default 512), at least one
+  full sequence. The budget is logged as a table at startup and reported as `vram_budget` in
+  `GET /v1/runtime/state` and by `Engine.vram_budget()`. `configs/dev.yaml` keeps a fixed pool.
 - GPU memory manager with pools and owner tags (docs/gpu-memory.md): NeuroServe's own GPU
   allocations (batched-prefill scratch, CUDA Graph buffers, every sequence's block table) come from
   a stream-ordered pool with a release threshold; cuda-llm-engine's (weights, KV pool, activations,

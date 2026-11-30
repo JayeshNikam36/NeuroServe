@@ -354,7 +354,8 @@ def main(argv: list[str] | None = None) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     meta: dict[str, Any] = {
         "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "git_commit": compare._git_commit(),
-        "config": str(args.config), "model": base_cfg.model.name, "base_pages": base_cfg.engine.num_pages,
+        "config": str(args.config), "model": base_cfg.model.name,
+        "base_pages": prefix_ab.base_pool_pages(base_cfg.engine),
         "pool_pages": cfg["engine"]["num_pages"], "pool_fraction": args.pool_fraction,
         "concurrency": args.concurrency, "duration_min": args.duration_min, "warmup_min": args.warmup_min,
         "interval_s": args.interval_s, "cancel_fraction": args.cancel_fraction, "seed": args.seed,
