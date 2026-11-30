@@ -134,6 +134,26 @@ public:
         return out;
     }
 
+    // The VRAM budget startup measured and the KV pool it chose (Day 59, docs/gpu-memory.md).
+    py::dict vram_budget() const {
+        const core::VramBudget& b = backend_->vram_budget();
+        py::dict out;
+        out["auto_sized"] = b.auto_sized;
+        out["device_total_bytes"] = b.device_total_bytes;
+        out["free_at_start_bytes"] = b.free_at_start_bytes;
+        out["weights_bytes"] = b.weights_bytes;
+        out["workspace_bytes"] = b.workspace_bytes;
+        out["free_before_kv_bytes"] = b.free_before_kv_bytes;
+        out["headroom_bytes"] = b.headroom_bytes;
+        out["page_bytes"] = b.page_bytes;
+        out["tokens_per_page"] = b.tokens_per_page;
+        out["kv_pages"] = b.kv_pages;
+        out["kv_bytes"] = b.kv_bytes;
+        out["free_after_kv_bytes"] = b.free_after_kv_bytes;
+        out["table"] = core::describe(b);
+        return out;
+    }
+
     // GPU memory by owner (Day 58, docs/gpu-memory.md). Bytes throughout.
     py::dict memory() const {
         const ns::GpuMemoryManager::Report r = backend_->memory_report();
@@ -378,7 +398,7 @@ PYBIND11_MODULE(_core, m) {
                          const std::string& scheduling_policy, int priority_aging_ms, int max_queue,
                          int queue_timeout_ms, int decision_log_capacity, bool prefix_caching,
                          const std::string& kv_admission, int prefill_chunk_tokens, bool mixed_steps,
-                         bool cuda_graphs) {
+                         bool cuda_graphs, int vram_headroom_mib) {
                  core::EngineLoopOptions loop_options;
                  loop_options.max_batch = max_batch;
                  loop_options.max_batch_tokens = max_batch_tokens;
@@ -399,6 +419,10 @@ PYBIND11_MODULE(_core, m) {
                  if (queue_timeout_ms < 0) {
                      throw std::invalid_argument("queue_timeout_ms must be 0 (no timeout) or more");
                  }
+                 if (num_pages < 0 || vram_headroom_mib < 0) {
+                     throw std::invalid_argument("num_pages must be 0 (auto: as many as fit) or more, "
+                                                 "vram_headroom_mib 0 or more");
+                 }
                  if (decision_log_capacity < 1) {
                      throw std::invalid_argument("decision_log_capacity must be at least 1");
                  }
@@ -412,6 +436,7 @@ PYBIND11_MODULE(_core, m) {
                  config.device_index = device_index;
                  config.prefix_caching = prefix_caching;
                  config.cuda_graphs = cuda_graphs;
+                 config.vram_headroom_bytes = static_cast<std::size_t>(vram_headroom_mib) << 20;
                  py::gil_scoped_release release;  // loading 2.5 GB of weights takes seconds
                  return std::make_unique<Engine>(config, std::move(loop_options), std::move(policy));
              }),
@@ -422,7 +447,7 @@ PYBIND11_MODULE(_core, m) {
              py::arg("priority_aging_ms") = 1000, py::arg("max_queue") = 1024, py::arg("queue_timeout_ms") = 0,
              py::arg("decision_log_capacity") = 4096, py::arg("prefix_caching") = false,
              py::arg("kv_admission") = "on-demand", py::arg("prefill_chunk_tokens") = 0,
-             py::arg("mixed_steps") = true, py::arg("cuda_graphs") = true)
+             py::arg("mixed_steps") = true, py::arg("cuda_graphs") = true, py::arg("vram_headroom_mib") = 512)
         .def("run", &Engine::run,
              py::arg("prompt_ids"), py::arg("max_new_tokens") = 32, py::kw_only(),
              py::arg("stop_token_ids") = std::vector<ns::TokenId>{}, py::arg("client_request_id") = "",
@@ -446,6 +471,8 @@ PYBIND11_MODULE(_core, m) {
              "pages are freed, and its caller gets RequestCancelled. False if no unfinished request has this id.")
         .def("model_info", &Engine::model_info)
         .def("kv_stats", &Engine::kv_stats)
+        .def("vram_budget", &Engine::vram_budget,
+             "What startup measured and the KV pool it chose (bytes), and the table the server logs.")
         .def("memory", &Engine::memory,
              "GPU memory by owner (weights, workspace, kv, other): bytes through the pool and recorded "
              "from the engine, what each is made of, the pool and the device (docs/gpu-memory.md).")

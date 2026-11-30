@@ -167,6 +167,13 @@ class FakeEngine:
         self.cancelled.append(request_id)
         return True
 
+    def vram_budget(self):
+        mib = 1 << 20
+        return {"auto_sized": True, "device_total_bytes": 6140 * mib, "free_at_start_bytes": 5000 * mib,
+                "weights_bytes": 2357 * mib, "workspace_bytes": 53 * mib, "free_before_kv_bytes": 2590 * mib,
+                "headroom_bytes": 512 * mib, "page_bytes": mib // 2, "tokens_per_page": 16, "kv_pages": 4155,
+                "kv_bytes": 4156 * mib // 2, "free_after_kv_bytes": 512 * mib, "table": "VRAM budget\n"}
+
     def memory(self):
         owner = {"bytes": 0, "pool_bytes": 0, "external_bytes": 0, "peak_bytes": 0, "allocations": 0}
         return {"owners": {"weights": {**owner, "bytes": 2 << 30, "external_bytes": 2 << 30, "peak_bytes": 2 << 30,
@@ -790,6 +797,24 @@ def test_runtime_state_of_an_idle_engine(tok):
         state = client.get("/v1/runtime/state").json()
     assert state["kv_cache"]["occupancy"] == 0.0 and state["kv_cache"]["free_pages"] == 64
     assert state["prefix_cache"]["hit_rate"] == 0.0 and state["prefix_cache"]["miss_pages"] == 0
+
+
+def test_runtime_state_reports_the_vram_budget(tok):
+    app, _, _ = make_app(tok)
+    with TestClient(app) as client:
+        budget = client.get("/v1/runtime/state").json()["vram_budget"]
+    assert budget == {"kv_pool": "auto", "device_total_mib": 6140.0, "free_at_start_mib": 5000.0,
+                      "weights_mib": 2357.0, "workspace_mib": 53.0, "free_before_kv_mib": 2590.0,
+                      "headroom_mib": 512.0, "kv_mib": 2078.0, "kv_pages": 4155, "kv_tokens": 66480,
+                      "free_after_kv_mib": 512.0}
+
+
+def test_the_kv_pool_is_sized_from_free_memory_by_default():
+    assert make_config().engine.num_pages == "auto" and make_config().engine.vram_headroom_mib == 512
+    assert make_config(num_pages=512).engine.num_pages == 512
+    for bad in ({"num_pages": 0}, {"num_pages": "lots"}, {"vram_headroom_mib": -1}):
+        with pytest.raises(ValueError):
+            make_config(**bad)
 
 
 def test_runtime_state_reports_gpu_memory_by_owner(tok):

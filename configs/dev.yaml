@@ -7,7 +7,9 @@ model:
 
 engine:
   max_prompt_tokens: 512
-  num_pages: 2048                           # 2048 x 16 tokens x 32 KiB = 1 GiB of KV cache
+  num_pages: 2048                           # 2048 x 16 tokens x 32 KiB = 1 GiB of KV cache; fixed here so
+                                            # benchmarks compare; "auto" (the default) sizes it from free memory
+  vram_headroom_mib: 512                    # left free at startup (docs/gpu-memory.md)
   max_batch: 8
   max_batch_tokens: 512                     # tokens per engine step (prefill + decode); >= max_prompt_tokens
   max_pages_per_sequence: 64                # 1024 tokens per sequence (prompt + output)

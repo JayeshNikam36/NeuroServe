@@ -27,7 +27,10 @@ class ModelSection(_Strict):
 
 class EngineSection(_Strict):
     max_prompt_tokens: int = Field(default=512, ge=1)
-    num_pages: int = Field(default=2048, ge=1)
+    # KV pages of 16 tokens. "auto": as many as fit the GPU, from the free memory measured once the
+    # model is loaded, less vram_headroom_mib (docs/gpu-memory.md, Day 59).
+    num_pages: int | Literal["auto"] = "auto"
+    vram_headroom_mib: int = Field(default=512, ge=0)
     max_batch: int = Field(default=8, ge=1)
     max_batch_tokens: int = Field(default=512, ge=1)  # tokens one engine step may process (prefill + decode)
     # Chunked prefill: a prompt is prefilled at most this many tokens per step, so long prompts
@@ -83,6 +86,8 @@ class ServerConfig(_Strict):
 
     @model_validator(mode="after")
     def _check_limits(self) -> "ServerConfig":
+        if isinstance(self.engine.num_pages, int) and self.engine.num_pages < 1:
+            raise ValueError("engine.num_pages must be at least 1, or \"auto\"")
         per_sequence = PAGE_SIZE_TOKENS * self.engine.max_pages_per_sequence
         if self.engine.max_prompt_tokens + self.limits.max_tokens_limit > per_sequence:
             raise ValueError(
