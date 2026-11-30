@@ -604,7 +604,12 @@ CudaLlmEngineBackend::CudaLlmEngineBackend(const CudaLlmEngineConfig& config)
                              std::min(budget.free_at_start_bytes, budget.free_before_kv_bytes + budget.weights_bytes);
     budget.page_bytes = static_cast<std::size_t>(config.page_size_tokens) * kv_bytes_per_token(impl_->model);
     if (budget.auto_sized) {
-        impl_->config.num_pages = core::plan_kv_pool(budget.free_before_kv_bytes, config.vram_headroom_bytes,
+        // The engine allocates the pool as one cudaMalloc per layer for K and one for V, and the
+        // driver rounds each up to its 2 MiB granularity (measured: 57 MiB over 32 allocations on
+        // Day 59). Planned for, so what is left is the headroom, not 2 MiB per allocation less.
+        constexpr std::size_t kAllocationGranularity = std::size_t{2} << 20;
+        const std::size_t rounding = 2 * static_cast<std::size_t>(impl_->model.n_layers) * kAllocationGranularity;
+        impl_->config.num_pages = core::plan_kv_pool(budget.free_before_kv_bytes, config.vram_headroom_bytes + rounding,
                                                      budget.page_bytes, 1, config.max_pages_per_sequence)
                                       .pages;
     }

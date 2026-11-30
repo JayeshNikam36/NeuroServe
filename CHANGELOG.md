@@ -34,8 +34,10 @@ before 1.0, minor versions may change the API.
 - VRAM budget at startup (docs/gpu-memory.md): with `engine.num_pages: auto` (the default;
   `num_pages=0` in `Engine`) the KV pool takes the free memory measured once the model and the
   other startup buffers are loaded, less `engine.vram_headroom_mib` (default 512), at least one
-  full sequence. The budget is logged as a table at startup and reported as `vram_budget` in
-  `GET /v1/runtime/state` and by `Engine.vram_budget()`. `configs/dev.yaml` keeps a fixed pool.
+  full sequence, allowing for the driver's 2 MiB rounding of each of the pool's 32 allocations. On
+  the 6 GB RTX 4050 Laptop GPU: 4,109 pages (65,744 tokens), 519 MiB left free. The budget is
+  logged as a table at startup and reported as `vram_budget` in `GET /v1/runtime/state` and by
+  `Engine.vram_budget()`. `configs/dev.yaml` keeps a fixed pool; benchmarks scale from 2,048 pages.
 - GPU memory manager with pools and owner tags (docs/gpu-memory.md): NeuroServe's own GPU
   allocations (batched-prefill scratch, CUDA Graph buffers, every sequence's block table) come from
   a stream-ordered pool with a release threshold; cuda-llm-engine's (weights, KV pool, activations,
