@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 // Prefill from a cached offset (docs/kv-cache.md, "Prefill from a cached offset", Day 34).
 // Internal to the CUDA backend: uses cuda-llm-engine's types and kernels, without modifying it.
 
@@ -48,6 +49,14 @@ struct PrefillPart {
 
 // Device buffers for a batched prefill of up to max_seqs sequences: their block tables, offsets
 // and tile map, and the last rows and logits of every sequence.
+// What the transfer timing saw (Day 61), summed over the traced passes, in milliseconds.
+struct TransferTrace {
+    std::uint64_t passes = 0;
+    double upload_ms = 0;      // the copy stream's uploads (all but the token ids)
+    double overlapped_ms = 0;  // of those, while the compute stream was running layer 0
+    double compute_ms = 0;     // the compute stream's ids, embedding and layer 0
+};
+
 struct PrefillBatchScratch {
     int max_seqs = 0;
     int max_pages = 0;
@@ -59,6 +68,20 @@ struct PrefillBatchScratch {
     __half* d_last = nullptr;   // [max_seqs, hidden]: each sequence's last hidden row
     __half* d_last_norm = nullptr;
     __half* d_logits = nullptr;  // [max_seqs, vocab]
+    // Transfers (Day 61, docs/prefill-attention.md): a copy stream of its own and pinned staging.
+    // The inputs go up on the copy stream, the token ids first, so the embedding and layer 0's
+    // norm and Q/K/V GEMMs run on the compute (legacy) stream while the rest of them lands; the
+    // greedy choice is made on the GPU and only the next tokens come back. Events order the two.
+    int* d_next = nullptr;         // [max_seqs]
+    cudaStream_t copy_stream = nullptr;
+    int* h_stage = nullptr;        // pinned: ids, positions, tables, cu, start, tile map, each sequence's table
+    int* h_next = nullptr;         // pinned: [max_seqs]
+    size_t stage_ints = 0;
+    cudaEvent_t ev_entry = nullptr, ev_inputs = nullptr, ev_done = nullptr, ev_out = nullptr;
+    // Optional timing of the overlap (set_transfer_trace): timestamps on both streams.
+    bool trace = false;
+    cudaEvent_t ev_t_copy0 = nullptr, ev_t_compute0 = nullptr, ev_t_layer0 = nullptr;
+    TransferTrace totals;
 };
 
 // Through the GPU memory manager (Day 58), as workspace.

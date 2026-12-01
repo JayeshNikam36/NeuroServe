@@ -817,6 +817,16 @@ GpuMemoryManager::Report CudaLlmEngineBackend::memory_report() const { return im
 
 const core::VramBudget& CudaLlmEngineBackend::vram_budget() const noexcept { return impl_->budget; }
 
+void CudaLlmEngineBackend::set_transfer_trace(bool on) {
+    impl_->prefill_scratch.trace = on;
+    impl_->prefill_scratch.totals = {};
+}
+
+CudaLlmEngineBackend::TransferTrace CudaLlmEngineBackend::transfer_trace() const {
+    const auto& t = impl_->prefill_scratch.totals;
+    return {t.passes, t.upload_ms, t.overlapped_ms, t.compute_ms};
+}
+
 void CudaLlmEngineBackend::reset_decode_host_times() {
     if (impl_->graphs) {
         impl_->graphs->reset_host_times();

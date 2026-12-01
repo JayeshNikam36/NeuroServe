@@ -31,6 +31,12 @@ before 1.0, minor versions may change the API.
   packed three ways, match Hugging Face 24/24. Prefill throughput for a burst of 64-token prompts
   1.86x (3,314 -> 6,165 tokens/s).
   `CudaLlmEngineBackend::batched_prefills()` / `batched_prefill_sequences()` count it.
+- Copy stream and pinned host buffers for batched-prefill and mixed passes (docs/prefill-attention.md):
+  the inputs go up from pinned staging, the token ids on the compute stream and the rest on a
+  non-blocking copy stream, overlapping the embedding and layer 0's GEMMs; the greedy choice is made on the GPU
+  (`neuroserve::kernels::argmax_first_rows`), so B tokens come back instead of B rows of logits
+  (2 MiB for 8 sequences). `set_transfer_trace()` / `transfer_trace()` measure the overlap with
+  CUDA events on both streams.
 - `ns_alloc_bench` (benchmarks/alloc): host latency of GPU allocations and frees through
   cudaMalloc/cudaFree, a raw memory pool and `GpuMemoryManager`, for block tables, scratch and large
   buffers, with the GPU idle and busy; interleaved rounds, latency distributions. Measured: freeing a

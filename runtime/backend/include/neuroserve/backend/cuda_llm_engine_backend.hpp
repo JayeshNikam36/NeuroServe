@@ -126,6 +126,17 @@ public:
     // Safe from any thread.
     GpuMemoryManager::Report memory_report() const;
 
+    // The overlap of a pass's uploads with its compute (Day 61, docs/prefill-attention.md): when on,
+    // each batched-prefill or mixed pass times, with CUDA events on both streams, the copy stream's
+    // uploads (all but the token ids) and how much of them ran while layer 0 computed. Off by default (events
+    // cost a little). Read and switched from the thread that runs the steps.
+    struct TransferTrace {
+        std::uint64_t passes = 0;
+        double upload_ms = 0, overlapped_ms = 0, compute_ms = 0;  // summed over the traced passes
+    };
+    void set_transfer_trace(bool on);  // also resets the totals
+    TransferTrace transfer_trace() const;
+
     // What startup measured and decided for the KV pool (Day 59, docs/gpu-memory.md).
     const core::VramBudget& vram_budget() const noexcept;  // mixed steps run as one forward pass (Day 53)
 

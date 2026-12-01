@@ -1,7 +1,8 @@
 # NeuroServe's own CUDA kernels (Phase 4), independent of cuda-llm-engine: tested on their own in
 # ns_cuda_tests, without a model.
 add_library(neuroserve_kernels
-    src/attention_varlen.cu)
+    src/attention_varlen.cu
+    src/argmax.cu)
 add_library(neuroserve::kernels ALIAS neuroserve_kernels)
 
 target_include_directories(neuroserve_kernels
