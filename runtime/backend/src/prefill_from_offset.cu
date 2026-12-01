@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "neuroserve/kernels/argmax.hpp"
 #include "neuroserve/kernels/attention_varlen.hpp"
 
 #include "embedding.cuh"
@@ -135,7 +136,7 @@ void layer_forward_batch(cublasHandle_t handle, const LayerConfig& c, const Laye
                          __half* v_pool, const std::vector<PrefillPart>& parts, const std::vector<int>& cu,
                          int page_size, neuroserve::kernels::VarlenAttentionArgs a, const int* d_tile_map,
                          int num_tiles, const std::vector<DecodeRow>& decodes, const int* d_decode_tables,
-                         const int* d_decode_lens, int max_decode_keys) {
+                         const int* d_decode_lens, int max_decode_keys, cudaEvent_t inputs_ready) {
     const int qdim = c.n_heads * c.head_dim, kvdim = c.n_kv_heads * c.head_dim;
     const size_t n_hidden = static_cast<size_t>(T) * c.hidden;
 
@@ -143,6 +144,9 @@ void layer_forward_batch(cublasHandle_t handle, const LayerConfig& c, const Laye
     linear(handle, s.norm, w.wq, s.q, T, c.hidden, qdim);
     linear(handle, s.norm, w.wk, s.k, T, c.hidden, kvdim);
     linear(handle, s.norm, w.wv, s.v, T, c.hidden, kvdim);
+    if (inputs_ready != nullptr) {  // layer 0: the positions, tables and tile map must have landed
+        CUDA_CHECK(cudaStreamWaitEvent(nullptr, inputs_ready, 0));
+    }
     rope_apply(s.q, s.k, d_positions, d_inv_freq, T, c.n_heads, c.n_kv_heads, c.head_dim);
 
     for (size_t b = 0; b < parts.size(); ++b) {  // each sequence's new K/V into its own pages, first
@@ -277,14 +281,39 @@ PrefillBatchScratch alloc_prefill_batch_scratch(const Model& m, int max_seqs, in
     s.d_last = static_cast<__half*>(get(sizeof(__half) * rows));
     s.d_last_norm = static_cast<__half*>(get(sizeof(__half) * rows));
     s.d_logits = static_cast<__half*>(get(sizeof(__half) * static_cast<size_t>(max_seqs) * static_cast<size_t>(m.vocab)));
+    s.d_next = static_cast<int*>(get(sizeof(int) * static_cast<size_t>(max_seqs)));
+    // Transfers (Day 61): a non-blocking copy stream (it must not wait for the legacy stream by
+    // itself, or nothing would overlap), pinned staging, events for the order.
+    const size_t table_ints = static_cast<size_t>(max_seqs) * static_cast<size_t>(max_pages);
+    s.stage_ints = 2 * static_cast<size_t>(m.max_T) + 2 * table_ints + static_cast<size_t>(2 * max_seqs + 1) +
+                   2 * static_cast<size_t>(s.max_tiles);
+    CUDA_CHECK(cudaStreamCreateWithFlags(&s.copy_stream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaMallocHost(&s.h_stage, s.stage_ints * sizeof(int)));
+    CUDA_CHECK(cudaMallocHost(&s.h_next, static_cast<size_t>(max_seqs) * sizeof(int)));
+    for (cudaEvent_t* e : {&s.ev_entry, &s.ev_done, &s.ev_out}) {
+        CUDA_CHECK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+    }
+    for (cudaEvent_t* e : {&s.ev_inputs, &s.ev_t_copy0, &s.ev_t_compute0, &s.ev_t_layer0}) {
+        CUDA_CHECK(cudaEventCreate(e));  // timed: the trace reads them
+    }
     return s;
 }
 
 void free_prefill_batch_scratch(PrefillBatchScratch& s, neuroserve::GpuMemoryManager& memory) {
     for (void* p : {static_cast<void*>(s.d_tables), static_cast<void*>(s.d_cu), static_cast<void*>(s.d_start),
                     static_cast<void*>(s.d_tile_map), static_cast<void*>(s.d_last), static_cast<void*>(s.d_last_norm),
-                    static_cast<void*>(s.d_logits)}) {
+                    static_cast<void*>(s.d_logits), static_cast<void*>(s.d_next)}) {
         memory.free(p);
+    }
+    if (s.copy_stream != nullptr) {
+        cudaStreamSynchronize(s.copy_stream);
+        cudaStreamDestroy(s.copy_stream);
+    }
+    cudaFreeHost(s.h_stage);
+    cudaFreeHost(s.h_next);
+    for (cudaEvent_t e : {s.ev_entry, s.ev_inputs, s.ev_done, s.ev_out, s.ev_t_copy0, s.ev_t_compute0,
+                          s.ev_t_layer0}) {
+        if (e != nullptr) cudaEventDestroy(e);
     }
     s = PrefillBatchScratch{};
 }
@@ -307,6 +336,7 @@ std::vector<int> model_mixed_batch(Model& m, PagedKVCache& c, const std::vector<
                                std::to_string(s.max_seqs));
     }
     std::vector<int> cu{0}, start, ids, pos, tables(static_cast<size_t>(B) * static_cast<size_t>(s.max_pages), 0);
+    std::vector<Sequence*> own_tables;
     int max_keys = 1;
     for (int b = 0; b < Bp; ++b) {
         const PrefillPart& p = parts[static_cast<size_t>(b)];
@@ -329,9 +359,7 @@ std::vector<int> model_mixed_batch(Model& m, PagedKVCache& c, const std::vector<
             pos.push_back(t);  // position ids continue each sequence's cached prefix
         }
         std::copy(p.seq->pages.begin(), p.seq->pages.end(), tables.begin() + static_cast<long>(b) * s.max_pages);
-        // The sequence's own table, for kv_scatter and later the decode path.
-        CUDA_CHECK(cudaMemcpy(p.seq->d_table, p.seq->pages.data(), p.seq->pages.size() * sizeof(int),
-                              cudaMemcpyHostToDevice));
+        own_tables.push_back(p.seq);  // its own table too: for kv_scatter, and later the decode path
     }
     const int Tp = cu.back();
     int max_decode_keys = 1;
@@ -349,8 +377,7 @@ std::vector<int> model_mixed_batch(Model& m, PagedKVCache& c, const std::vector<
         max_decode_keys = std::max(max_decode_keys, len + 1);
         std::copy(d.seq->pages.begin(), d.seq->pages.end(),
                   tables.begin() + static_cast<long>(Bp + i) * s.max_pages);
-        CUDA_CHECK(cudaMemcpy(d.seq->d_table, d.seq->pages.data(), d.seq->pages.size() * sizeof(int),
-                              cudaMemcpyHostToDevice));
+        own_tables.push_back(d.seq);
     }
     if (static_cast<size_t>(max_decode_keys) * sizeof(float) > 48 * 1024) {
         throw std::logic_error("model_mixed_batch: a decode row's " + std::to_string(max_decode_keys) +
@@ -367,14 +394,53 @@ std::vector<int> model_mixed_batch(Model& m, PagedKVCache& c, const std::vector<
     if (static_cast<int>(tile_map.size() / 2) > s.max_tiles) {
         throw std::logic_error("model_prefill_batch: more tiles than the scratch holds");
     }
-    CUDA_CHECK(cudaMemcpy(m.d_ids, ids.data(), sizeof(int) * static_cast<size_t>(T), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(m.d_pos, pos.data(), sizeof(int) * static_cast<size_t>(T), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(s.d_tables, tables.data(), sizeof(int) * tables.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(s.d_cu, cu.data(), sizeof(int) * cu.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(s.d_start, start.data(), sizeof(int) * start.size(), cudaMemcpyHostToDevice));
+    // The inputs, staged in pinned memory and sent on the copy stream (Day 61): the token ids first,
+    // then the rest, each in one asynchronous copy. The copy stream first waits for whatever the
+    // compute stream had queued (it may still read these buffers).
+    int* h = s.h_stage;
+    struct Upload {
+        void* dst;
+        const int* src;
+        size_t n;
+    };
+    std::vector<Upload> rest;
+    const auto stage = [&h](const int* src, size_t n) {
+        std::copy(src, src + n, h);
+        const int* at = h;
+        h += n;
+        return at;
+    };
+    const int* h_ids = stage(ids.data(), ids.size());
+    rest.push_back({m.d_pos, stage(pos.data(), pos.size()), pos.size()});
+    rest.push_back({s.d_tables, stage(tables.data(), tables.size()), tables.size()});
+    rest.push_back({s.d_cu, stage(cu.data(), cu.size()), cu.size()});
+    rest.push_back({s.d_start, stage(start.data(), start.size()), start.size()});
     if (!tile_map.empty()) {
-        CUDA_CHECK(cudaMemcpy(s.d_tile_map, tile_map.data(), sizeof(int) * tile_map.size(), cudaMemcpyHostToDevice));
+        rest.push_back({s.d_tile_map, stage(tile_map.data(), tile_map.size()), tile_map.size()});
     }
+    for (Sequence* seq : own_tables) {
+        rest.push_back({seq->d_table, stage(seq->pages.data(), seq->pages.size()), seq->pages.size()});
+    }
+    if (h > s.h_stage + s.stage_ints) {
+        throw std::logic_error("model_mixed_batch: the inputs exceed the pinned staging");
+    }
+    // The ids go up on the compute stream itself, so the embedding starts without a cross-stream
+    // handoff (on WSL2 that handoff outlasted all the other uploads: nothing overlapped); the rest
+    // goes up on the copy stream meanwhile, and layer 0 waits for it just before RoPE.
+    CUDA_CHECK(cudaEventRecord(s.ev_entry, nullptr));
+    CUDA_CHECK(cudaStreamWaitEvent(s.copy_stream, s.ev_entry, 0));
+    if (s.trace) {
+        CUDA_CHECK(cudaEventRecord(s.ev_t_compute0, nullptr));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(m.d_ids, h_ids, sizeof(int) * static_cast<size_t>(T), cudaMemcpyHostToDevice,
+                               nullptr));
+    if (s.trace) {
+        CUDA_CHECK(cudaEventRecord(s.ev_t_copy0, s.copy_stream));
+    }
+    for (const Upload& u : rest) {
+        CUDA_CHECK(cudaMemcpyAsync(u.dst, u.src, sizeof(int) * u.n, cudaMemcpyHostToDevice, s.copy_stream));
+    }
+    CUDA_CHECK(cudaEventRecord(s.ev_inputs, s.copy_stream));
 
     neuroserve::kernels::VarlenAttentionArgs a;
     a.cu_seqlens_q = s.d_cu;
@@ -395,7 +461,11 @@ std::vector<int> model_mixed_batch(Model& m, PagedKVCache& c, const std::vector<
         layer_forward_batch(m.handle, m.cfg, m.layers[static_cast<size_t>(l)], m.scratch, m.d_x, m.d_pos,
                             m.d_inv_freq, T, c.k_pool[static_cast<size_t>(l)], c.v_pool[static_cast<size_t>(l)], parts,
                             cu, c.page_size, a, s.d_tile_map, static_cast<int>(tile_map.size() / 2), decodes,
-                            s.d_tables + static_cast<size_t>(Bp) * s.max_pages, s.d_start + Bp, max_decode_keys);
+                            s.d_tables + static_cast<size_t>(Bp) * s.max_pages, s.d_start + Bp, max_decode_keys,
+                            l == 0 ? s.ev_inputs : nullptr);
+        if (l == 0 && s.trace) {
+            CUDA_CHECK(cudaEventRecord(s.ev_t_layer0, nullptr));
+        }
     }
 
     // Each sequence's last row: the final norm and the head, once for all of them.
@@ -407,22 +477,28 @@ std::vector<int> model_mixed_batch(Model& m, PagedKVCache& c, const std::vector<
     }
     rmsnorm(s.d_last, m.final_norm, s.d_last_norm, B, H, m.cfg.eps);
     linear(m.handle, s.d_last_norm, m.embed, s.d_logits, B, H, m.vocab);
+    // The greedy choice on the GPU (Day 61; the host loop's rule, ties to the lowest id): B tokens
+    // come back on the copy stream instead of B rows of logits.
+    neuroserve::kernels::argmax_first_rows(s.d_logits, B, m.vocab, s.d_next, nullptr);
     CUDA_CHECK(cudaGetLastError());
-    std::vector<__half> host(static_cast<size_t>(B) * static_cast<size_t>(m.vocab));
-    CUDA_CHECK(cudaMemcpy(host.data(), s.d_logits, sizeof(__half) * host.size(), cudaMemcpyDeviceToHost));
-    std::vector<int> next(static_cast<size_t>(B));
+    CUDA_CHECK(cudaEventRecord(s.ev_done, nullptr));
+    CUDA_CHECK(cudaStreamWaitEvent(s.copy_stream, s.ev_done, 0));
+    CUDA_CHECK(cudaMemcpyAsync(s.h_next, s.d_next, sizeof(int) * static_cast<size_t>(B), cudaMemcpyDeviceToHost,
+                               s.copy_stream));
+    CUDA_CHECK(cudaEventRecord(s.ev_out, s.copy_stream));
+    CUDA_CHECK(cudaEventSynchronize(s.ev_out));
+    if (s.trace) {  // times from the compute stream's start: the copy stream's uploads against layer 0
+        float copy0 = 0, inputs = 0, layer0 = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&copy0, s.ev_t_compute0, s.ev_t_copy0));
+        CUDA_CHECK(cudaEventElapsedTime(&inputs, s.ev_t_compute0, s.ev_inputs));
+        CUDA_CHECK(cudaEventElapsedTime(&layer0, s.ev_t_compute0, s.ev_t_layer0));
+        ++s.totals.passes;
+        s.totals.upload_ms += std::max(0.f, inputs - copy0);
+        s.totals.overlapped_ms += std::max(0.f, std::min(inputs, layer0) - std::max(copy0, 0.f));
+        s.totals.compute_ms += std::max(0.f, layer0);
+    }
+    std::vector<int> next(s.h_next, s.h_next + B);
     for (int b = 0; b < B; ++b) {
-        const __half* row = host.data() + static_cast<size_t>(b) * m.vocab;
-        int best = 0;
-        float best_v = __half2float(row[0]);
-        for (int v = 1; v < m.vocab; ++v) {
-            const float x = __half2float(row[v]);
-            if (x > best_v) {  // strictly greater: ties stay with the lowest id, like argmax_first
-                best_v = x;
-                best = v;
-            }
-        }
-        next[static_cast<size_t>(b)] = best;
         if (b < Bp) {
             parts[static_cast<size_t>(b)].seq->len = static_cast<int>(parts[static_cast<size_t>(b)].ids->size());
         } else {

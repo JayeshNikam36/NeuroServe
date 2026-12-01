@@ -41,7 +41,8 @@ if(NS_ENABLE_CUDA)
     add_executable(ns_cuda_tests
         cuda/test_smoke.cpp
         cuda/test_device_info.cpp
-        cuda/test_attention_varlen.cpp)
+        cuda/test_attention_varlen.cpp
+        cuda/test_argmax.cpp)
     target_link_libraries(ns_cuda_tests PRIVATE neuroserve::cuda neuroserve::kernels GTest::gtest_main ns_warnings)
     gtest_discover_tests(ns_cuda_tests PROPERTIES LABELS "gpu")
 

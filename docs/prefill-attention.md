@@ -397,6 +397,42 @@ tokens/s, the server delivers about 365) and `mixed` (32/128/480-token prompts, 
   partial characters), while the engine's longest gap for the same requests was 21-69 ms. The
   report keeps the client's text gaps as a labelled reference column only.
 
+## Transfers on a copy stream (Day 61)
+
+A batched-prefill or mixed pass (`model_mixed_batch`) used to send its inputs with about ten
+synchronous `cudaMemcpy` calls from pageable memory (token ids, positions, block tables, segment
+offsets, starts, the tile map, and each sequence's own table), and to bring back **every
+sequence's full row of logits** (B x 128,256 FP16: 2 MiB for 8 sequences) for a greedy loop on
+the host. Now:
+
+- **The inputs are staged in pinned memory.** The token ids go up on the compute stream itself,
+  which then runs the embedding and layer 0's norm and Q/K/V GEMMs; the rest (positions, tables,
+  tile map) goes up meanwhile on a copy stream of its own (non-blocking: it must not wait for the
+  compute stream by itself, or nothing would overlap), and layer 0 waits for it just before RoPE,
+  the first kernel that reads them. The copy stream first waits for an event on the compute
+  stream, so it never overwrites a buffer queued work still reads. A first version sent the ids
+  on the copy stream too and had the compute stream wait for them: on WSL2 that cross-stream
+  handoff took longer than all the other uploads together, so they had finished before the
+  embedding started and nothing overlapped (0 of 0.30 ms).
+- **The greedy choice is made on the GPU** (`neuroserve::kernels::argmax_first_rows`, the host
+  loop's rule: ties to the lowest id, NaN never chosen; tested bit for bit against the host loop
+  on 64 rows of Llama 3's vocabulary, ties and extremes included), and only B tokens come back,
+  on the copy stream, into pinned memory, after an event on the compute stream. One host wait per
+  pass, on that last copy.
+- **The overlap is measured, not assumed:** Nsight Systems records no kernels under WSL2 (Day
+  46), so `set_transfer_trace(true)` times each pass with CUDA events on both streams: the copy
+  stream's uploads, and how much of them ran while layer 0 computed (`transfer_trace()`).
+
+Measured on the RTX 4050 Laptop (the instruct references, 2 traced passes after a warm-up run):
+the copy stream's uploads took 0.213 ms, **all of it (100%) while layer 0 computed** (2.54 ms of
+ids, embedding and layer 0), and every sequence still equals Hugging Face. The upload time is small
+next to a pass, so the gain is the blocking copies and the 2 MiB of logits no longer paid on the
+host, not the overlap itself.
+
+The decode paths are unchanged: a CUDA Graph decode step already copies in from pinned staging
+and out to pinned memory inside its graph (Day 56), and the engine's eager decode is
+cuda-llm-engine's own.
+
 ## The model it serves
 
 Llama 3.2 1B, FP16:
@@ -592,6 +628,7 @@ Hugging Face, prefix hits, copy-on-write, resumption) unchanged, and the step pr
 | 52 | Chunked prefill: long prompts split by the step budget, resumed from the cached offset each step, packed with other prefills and sharing steps with decodes | outputs equal for chunk sizes 64, 128, 256, 512 |
 | 53 | Mixed steps: the step's prefill chunks and decode tokens in one forward pass, attention dispatched per segment | every correctness suite passes with mixed steps on |
 | 54 | Benchmark chunked prefill: P99 ITL and TTFT with long prompts arriving, chunked against unchunked, order-balanced | `neuroserve.bench.chunked_ab` on `long_prompt` and `mixed` |
+| 61 | Copy stream and pinned buffers: a pass's uploads overlap layer 0, its greedy choice on the GPU | overlap measured with events; outputs equal Hugging Face |
 
 ## Out of scope
 

@@ -1105,3 +1105,36 @@ TEST_F(CudaPrefixCacheTest, MixedStepsWithLongPromptsReproduceHuggingFace) {
     backend_->set_prefix_caching(true);
     backend_->check_kv_invariants();
 }
+
+TEST_F(CudaPrefixCacheTest, UploadsOverlapLayerZeroAndOutputsAreUnchanged) {
+    // Transfers on a copy stream (Day 61): the instruct references prefilled in packs and mixed
+    // steps (half decode while half are prefilled 128 tokens per step), traced with CUDA events on
+    // both streams. The copy stream's uploads must run while layer 0 computes, and every sequence
+    // must still equal Hugging Face (the greedy choice is now made on the GPU). A first run untraced:
+    // the first passes load kernels lazily, which would swamp layer 0's time.
+    std::vector<std::size_t> n_new;
+    for (const auto& g : greedy_) {
+        n_new.push_back(g.size());
+    }
+    backend_->set_prefix_caching(false);
+    int mixed = 0;
+    (void)mixed_greedy(*backend_, prompts_, prompts_.size() / 2, 128, n_new, mixed);
+    backend_->set_transfer_trace(true);
+    mixed = 0;
+    const auto out = mixed_greedy(*backend_, prompts_, prompts_.size() / 2, 128, n_new, mixed);
+    const auto trace = backend_->transfer_trace();
+    backend_->set_transfer_trace(false);
+    backend_->set_prefix_caching(true);
+    for (std::size_t c = 0; c < prompts_.size(); ++c) {
+        EXPECT_EQ(out[c], greedy_[c]) << "case " << c;
+    }
+    ASSERT_GT(trace.passes, 0u);
+    EXPECT_GT(trace.upload_ms, 0.0);
+    EXPECT_GT(trace.overlapped_ms, 0.0) << "no upload ran while layer 0 computed";
+    EXPECT_LE(trace.overlapped_ms, trace.upload_ms + 1e-6);
+    std::printf("transfers: %llu passes; copy-stream uploads %.3f ms, of which %.3f ms (%.0f%%) while layer 0 "
+                "computed (%.2f ms of layer 0)\n",
+                static_cast<unsigned long long>(trace.passes), trace.upload_ms, trace.overlapped_ms,
+                100.0 * trace.overlapped_ms / trace.upload_ms, trace.compute_ms);
+    backend_->check_kv_invariants();
+}
