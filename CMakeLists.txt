@@ -71,6 +71,7 @@ if(NS_ENABLE_CUDA)
     add_subdirectory(benchmarks/block_size)
     add_subdirectory(benchmarks/attention)
     add_subdirectory(benchmarks/decode_graph)
+    add_subdirectory(benchmarks/alloc)
 
     if(NS_BUILD_PYTHON)
         add_subdirectory(bindings)

@@ -108,6 +108,38 @@ The headroom matters because the device's used memory includes more than a gigab
 nobody's in the ledger (Day 58): it is already gone when the free memory is measured, so the
 headroom only has to cover what is allocated after startup.
 
+## Allocation latency, measured (Day 60)
+
+`ns_alloc_bench` (benchmarks/alloc) times every allocation and free on the host, through
+`cudaMalloc`/`cudaFree`, a raw pool, and `GpuMemoryManager` (keeping 64 MiB, or nothing), in three
+workloads (block tables: 256 B, 32 live; scratch: 64 KiB-4 MiB, 4 live; large: 64 MiB, 1 live),
+with the GPU idle and busy (a ~100 us kernel on another stream before each operation); 3 measured
+rounds after 1 discarded, path order rotating, samples pooled. RTX 4050 Laptop GPU. Full report:
+[benchmarks/results/day60-alloc-latency.md](../benchmarks/results/day60-alloc-latency.md).
+
+| workload, GPU | cudaMalloc / cudaFree P50 (P99) | GpuMemoryManager P50 (P99) |
+| --- | --- | --- |
+| block table, idle: alloc / free | 1.59 (3.27) / 1.27 (2.57) us | **0.32 (0.50) / 0.43 (0.65) us** |
+| block table, busy: alloc / free | 2.63 (15.5) / **97.5 (181)** us | **0.63 (4.37) / 0.95 (8.76) us** |
+| scratch, idle: alloc / free | 3.71 (400) / 2.96 (246) us | 0.45 (1.50) / 0.42 (0.95) us |
+| scratch, busy: alloc / free | 5.07 (494) / 119 (440) us | 0.94 (7.80) / 0.97 (12.8) us |
+| 64 MiB, idle: alloc / free | 326 (5,107) / 1,757 (2,736) us | 0.32 (0.56) / 0.46 (0.69) us |
+| 64 MiB, busy: alloc / free | 310 (1,956) / 1,978 (2,430) us | 0.55 (5.73) / 0.82 (27.1) us |
+
+- **`cudaFree` waits for the GPU.** With a kernel running on another stream, freeing a 256-byte
+  block table takes 97.5 us at the median, the rest of that kernel; the pool's `cudaFreeAsync`
+  returns in under 1 us. That is the cost Day 58 removed from every request's completion; it
+  grows with whatever is running when the request finishes.
+- **The pool is 4-5x faster even on an idle GPU** for block tables (0.32 against 1.59 us to
+  allocate), and its tail is flat: P99.9 under 1.4 us idle, where `cudaMalloc`/`cudaFree` reach
+  7-12 us, and milliseconds for scratch and large buffers (`cudaFree` of 64 MiB: 1.8 ms at the
+  median, idle).
+- **The ledger costs about 0.05-0.1 us** per call (the manager against the raw pool).
+- **The release threshold made no measurable difference here**: with 0 kept, the pool still served
+  64 MiB in 0.26 us after every synchronization, so the driver did not return the memory between
+  these operations. The 64 MiB default stays; the benchmark cannot tell it apart from 0.
+- **Not the explanation of the 18-20 ms host steps of Day 54:** the worst `cudaFree` seen is 2.9 ms.
+
 ## Tests
 
 `tests/unit/test_memory_ledger.cpp` (the counting, on the CPU: owners, sources, items by label,
