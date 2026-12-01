@@ -31,6 +31,9 @@ before 1.0, minor versions may change the API.
   packed three ways, match Hugging Face 24/24. Prefill throughput for a burst of 64-token prompts
   1.86x (3,314 -> 6,165 tokens/s).
   `CudaLlmEngineBackend::batched_prefills()` / `batched_prefill_sequences()` count it.
+- `ns_alloc_bench` (benchmarks/alloc): host latency of GPU allocations and frees through
+  cudaMalloc/cudaFree, a raw memory pool and `GpuMemoryManager`, for block tables, scratch and large
+  buffers, with the GPU idle and busy; interleaved rounds, latency distributions.
 - VRAM budget at startup (docs/gpu-memory.md): with `engine.num_pages: auto` (the default;
   `num_pages=0` in `Engine`) the KV pool takes the free memory measured once the model and the
   other startup buffers are loaded, less `engine.vram_headroom_mib` (default 512), at least one
