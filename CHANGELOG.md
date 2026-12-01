@@ -33,7 +33,9 @@ before 1.0, minor versions may change the API.
   `CudaLlmEngineBackend::batched_prefills()` / `batched_prefill_sequences()` count it.
 - `ns_alloc_bench` (benchmarks/alloc): host latency of GPU allocations and frees through
   cudaMalloc/cudaFree, a raw memory pool and `GpuMemoryManager`, for block tables, scratch and large
-  buffers, with the GPU idle and busy; interleaved rounds, latency distributions.
+  buffers, with the GPU idle and busy; interleaved rounds, latency distributions. Measured: freeing a
+  block table while the GPU is busy takes 97.5 us at the median with cudaFree and 0.95 us from the
+  pool; allocating one, 1.59 against 0.32 us on an idle GPU.
 - VRAM budget at startup (docs/gpu-memory.md): with `engine.num_pages: auto` (the default;
   `num_pages=0` in `Engine`) the KV pool takes the free memory measured once the model and the
   other startup buffers are loaded, less `engine.vram_headroom_mib` (default 512), at least one
