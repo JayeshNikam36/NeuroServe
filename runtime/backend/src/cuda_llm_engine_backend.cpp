@@ -495,6 +495,7 @@ struct CudaLlmEngineBackend::Impl {
             if (!graphs) {
                 graphs.emplace(model, *cache, config.max_batch, config.max_pages_per_sequence, config.num_pages,
                                *memory);
+                graphs->set_fused_norm(prefill_scratch.fused_norm);
             }
             if (static_cast<int>(seqs.size()) <= graphs->max_bucket()) {
                 graphs->step(seqs, ids, next, decode_path == CudaLlmEngineBackend::DecodePath::kGraph);
@@ -530,7 +531,7 @@ struct CudaLlmEngineBackend::Impl {
             const int end = std::min(n, done + chunk);
             backend_detail::model_prefill_from(model, *cache, seq,
                                                end == n ? ids : std::vector<int>(ids.begin(), ids.begin() + end), done,
-                                               logits);
+                                               logits, prefill_scratch.fused_norm);
             done = end;
         }
         finish_prefill(id, seq, prompt);
@@ -596,6 +597,7 @@ CudaLlmEngineBackend::CudaLlmEngineBackend(const CudaLlmEngineConfig& config)
     impl_->prefill_scratch = backend_detail::alloc_prefill_batch_scratch(impl_->model, config.max_batch,
                                                                          config.max_pages_per_sequence, *impl_->memory);
     impl_->prefill_scratch_allocated = true;
+    impl_->prefill_scratch.fused_norm = config.fused_norm;
 
     // The KV pool last, so its size can use what the rest left (Day 59, docs/gpu-memory.md).
     budget.weights_bytes = model_weight_bytes(impl_->model);
@@ -821,6 +823,15 @@ void CudaLlmEngineBackend::set_transfer_trace(bool on) {
     impl_->prefill_scratch.trace = on;
     impl_->prefill_scratch.totals = {};
 }
+
+void CudaLlmEngineBackend::set_fused_norm(bool on) {
+    impl_->prefill_scratch.fused_norm = on;
+    if (impl_->graphs) {
+        impl_->graphs->set_fused_norm(on);
+    }
+}
+
+bool CudaLlmEngineBackend::fused_norm() const noexcept { return impl_->prefill_scratch.fused_norm; }
 
 CudaLlmEngineBackend::TransferTrace CudaLlmEngineBackend::transfer_trace() const {
     const auto& t = impl_->prefill_scratch.totals;

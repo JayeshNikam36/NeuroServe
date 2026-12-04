@@ -52,6 +52,12 @@ public:
     const HostTimes& host_times() const { return times_; }
     void reset_host_times() { times_ = {}; }
 
+    // Each residual add fused with the norm after it, the last with the final norm (Day 62,
+    // docs/fused-norm.md); on by default. Changing it drops the captured graphs: they are captured
+    // again, the new way, on their next use.
+    void set_fused_norm(bool on);
+    bool fused_norm() const { return fused_norm_; }
+
 private:
     void enqueue(int bucket, int splits);   // the step's work on stream_, for `bucket` rows
     cudaGraphExec_t graph_for(int bucket, int splits);
@@ -77,6 +83,7 @@ private:
     std::map<int, cudaGraphExec_t> execs_;  // key: bucket * 64 + splits
     std::uint64_t replays_ = 0;
     HostTimes times_;
+    bool fused_norm_ = true;
 };
 
 }  // namespace neuroserve::backend_detail

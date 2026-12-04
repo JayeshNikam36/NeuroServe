@@ -1138,3 +1138,38 @@ TEST_F(CudaPrefixCacheTest, UploadsOverlapLayerZeroAndOutputsAreUnchanged) {
                 100.0 * trace.overlapped_ms / trace.upload_ms, trace.compute_ms);
     backend_->check_kv_invariants();
 }
+
+TEST_F(CudaPrefixCacheTest, FusedNormMatchesTheEngineKernelsInEveryPath) {
+    // Fused residual + RMSNorm (Day 62, docs/fused-norm.md): with it off (the engine's residual_add
+    // and rmsnorm, two kernels) and on (one), every path through NeuroServe's own layers must equal
+    // Hugging Face: packed and mixed passes, prefill continued from a cached offset (prefill_more),
+    // and graph decode (captured again after the switch).
+    ASSERT_TRUE(backend_->fused_norm()) << "on by default";
+    std::vector<std::size_t> n_new;
+    for (const auto& g : greedy_) {
+        n_new.push_back(g.size());
+    }
+    backend_->set_prefix_caching(false);
+    backend_->set_decode_path(CudaLlmEngineBackend::DecodePath::kGraph);
+    const std::uint64_t replays_before = backend_->cuda_graph_replays();
+    for (const bool fused : {false, true}) {
+        backend_->set_fused_norm(fused);
+        EXPECT_EQ(backend_->fused_norm(), fused);
+        const char* name = fused ? "fused" : "unfused";
+        int mixed = 0;
+        const auto out = mixed_greedy(*backend_, prompts_, prompts_.size() / 2, 128, n_new, mixed);
+        EXPECT_GT(mixed, 0);
+        for (std::size_t c = 0; c < prompts_.size(); ++c) {
+            EXPECT_EQ(out[c], greedy_[c]) << name << ", mixed steps, case " << c;
+        }
+        for (std::size_t c = 0; c < 2 && c < prompts_.size(); ++c) {
+            EXPECT_EQ(generate_chunked(prompts_[c], greedy_[c].size(), 64), greedy_[c])
+                << name << ", chunks of 64, case " << c;
+        }
+    }
+    EXPECT_GT(backend_->cuda_graph_replays(), replays_before) << "no decode step was replayed";
+    backend_->set_decode_path(CudaLlmEngineBackend::DecodePath::kEager);
+    backend_->set_fused_norm(true);
+    backend_->set_prefix_caching(true);
+    backend_->check_kv_invariants();
+}
