@@ -12,6 +12,7 @@
 #include "neuroserve/kernels/attention_varlen.hpp"
 
 #include "embedding.cuh"
+#include "fused_norm.cuh"
 #include "kv_scatter.cuh"
 #include "linear.cuh"
 #include "residual_add.cuh"
@@ -102,11 +103,13 @@ __global__ void attention_decode_rows_kernel(const __half* __restrict__ q, const
 // positions start .. start + T - 1 and attention over the whole cached prefix.
 void layer_forward_from(cublasHandle_t handle, const LayerConfig& c, const LayerWeights& w, LayerScratch& s,
                         __half* x, const int* d_positions, const float* d_inv_freq, int T, int start,
-                        __half* k_pool, __half* v_pool, const int* d_table, int page_size) {
+                        __half* k_pool, __half* v_pool, const int* d_table, int page_size, const NormFusion& nf) {
     const int qdim = c.n_heads * c.head_dim, kvdim = c.n_kv_heads * c.head_dim;
     const size_t n_hidden = static_cast<size_t>(T) * c.hidden;
 
-    rmsnorm(x, w.attn_norm, s.norm, T, c.hidden, c.eps);
+    if (!nf.normed_in) {
+        rmsnorm(x, w.attn_norm, s.norm, T, c.hidden, c.eps);
+    }
     linear(handle, s.norm, w.wq, s.q, T, c.hidden, qdim);
     linear(handle, s.norm, w.wk, s.k, T, c.hidden, kvdim);
     linear(handle, s.norm, w.wv, s.v, T, c.hidden, kvdim);
@@ -118,14 +121,22 @@ void layer_forward_from(cublasHandle_t handle, const LayerConfig& c, const Layer
                             c.head_dim);
 
     linear(handle, s.attn, w.wo, s.proj, T, qdim, c.hidden);
-    residual_add(x, s.proj, x, n_hidden);
-
-    rmsnorm(x, w.mlp_norm, s.norm, T, c.hidden, c.eps);
+    if (nf.on) {
+        neuroserve::kernels::residual_rmsnorm(x, s.proj, w.mlp_norm, s.norm, T, c.hidden, c.eps, nullptr);
+    } else {
+        residual_add(x, s.proj, x, n_hidden);
+        rmsnorm(x, w.mlp_norm, s.norm, T, c.hidden, c.eps);
+    }
     linear(handle, s.norm, w.w_gate, s.gate, T, c.hidden, c.inter);
     linear(handle, s.norm, w.w_up, s.up, T, c.hidden, c.inter);
     swiglu(s.gate, s.up, s.act, static_cast<size_t>(T) * c.inter);
     linear(handle, s.act, w.w_down, s.proj, T, c.inter, c.hidden);
-    residual_add(x, s.proj, x, n_hidden);
+    if (nf.next_norm != nullptr) {  // the next layer's attention norm (or the final norm), fused
+        neuroserve::kernels::residual_rmsnorm(x, s.proj, nf.next_norm, nf.next_out ? nf.next_out : s.norm, T,
+                                              c.hidden, c.eps, nullptr);
+    } else {
+        residual_add(x, s.proj, x, n_hidden);
+    }
 }
 
 // layer_forward_from for a pack of sequences: the projections, RoPE (packed positions) and the MLP
@@ -136,11 +147,14 @@ void layer_forward_batch(cublasHandle_t handle, const LayerConfig& c, const Laye
                          __half* v_pool, const std::vector<PrefillPart>& parts, const std::vector<int>& cu,
                          int page_size, neuroserve::kernels::VarlenAttentionArgs a, const int* d_tile_map,
                          int num_tiles, const std::vector<DecodeRow>& decodes, const int* d_decode_tables,
-                         const int* d_decode_lens, int max_decode_keys, cudaEvent_t inputs_ready) {
+                         const int* d_decode_lens, int max_decode_keys, cudaEvent_t inputs_ready,
+                         const NormFusion& nf) {
     const int qdim = c.n_heads * c.head_dim, kvdim = c.n_kv_heads * c.head_dim;
     const size_t n_hidden = static_cast<size_t>(T) * c.hidden;
 
-    rmsnorm(x, w.attn_norm, s.norm, T, c.hidden, c.eps);
+    if (!nf.normed_in) {
+        rmsnorm(x, w.attn_norm, s.norm, T, c.hidden, c.eps);
+    }
     linear(handle, s.norm, w.wq, s.q, T, c.hidden, qdim);
     linear(handle, s.norm, w.wk, s.k, T, c.hidden, kvdim);
     linear(handle, s.norm, w.wv, s.v, T, c.hidden, kvdim);
@@ -181,14 +195,22 @@ void layer_forward_batch(cublasHandle_t handle, const LayerConfig& c, const Laye
     }
 
     linear(handle, s.attn, w.wo, s.proj, T, qdim, c.hidden);
-    residual_add(x, s.proj, x, n_hidden);
-
-    rmsnorm(x, w.mlp_norm, s.norm, T, c.hidden, c.eps);
+    if (nf.on) {
+        neuroserve::kernels::residual_rmsnorm(x, s.proj, w.mlp_norm, s.norm, T, c.hidden, c.eps, nullptr);
+    } else {
+        residual_add(x, s.proj, x, n_hidden);
+        rmsnorm(x, w.mlp_norm, s.norm, T, c.hidden, c.eps);
+    }
     linear(handle, s.norm, w.w_gate, s.gate, T, c.hidden, c.inter);
     linear(handle, s.norm, w.w_up, s.up, T, c.hidden, c.inter);
     swiglu(s.gate, s.up, s.act, static_cast<size_t>(T) * c.inter);
     linear(handle, s.act, w.w_down, s.proj, T, c.inter, c.hidden);
-    residual_add(x, s.proj, x, n_hidden);
+    if (nf.next_norm != nullptr) {  // the next layer's attention norm (or the final norm), fused
+        neuroserve::kernels::residual_rmsnorm(x, s.proj, nf.next_norm, nf.next_out ? nf.next_out : s.norm, T,
+                                              c.hidden, c.eps, nullptr);
+    } else {
+        residual_add(x, s.proj, x, n_hidden);
+    }
 }
 
 // The engine's head_logits (engine/paged.cu, static there).
@@ -235,7 +257,7 @@ void copy_page(const Model& m, PagedKVCache& c, int from, int to) {
 }
 
 void model_prefill_from(Model& m, PagedKVCache& c, Sequence& seq, const std::vector<int>& ids, int start,
-                        std::vector<float>& logits) {
+                        std::vector<float>& logits, bool fused_norm) {
     const int total = static_cast<int>(ids.size());
     const int T = total - start;  // the uncached tokens
     if ((seq.len != 0 && seq.len != start) || start <= 0 || T <= 0) {  // cached prefix, or the next chunk
@@ -258,7 +280,7 @@ void model_prefill_from(Model& m, PagedKVCache& c, Sequence& seq, const std::vec
     for (int l = 0; l < m.n_layers; l++) {
         layer_forward_from(m.handle, m.cfg, m.layers[static_cast<size_t>(l)], m.scratch, m.d_x, m.d_pos,
                            m.d_inv_freq, T, start, c.k_pool[static_cast<size_t>(l)], c.v_pool[static_cast<size_t>(l)],
-                           seq.d_table, c.page_size);
+                           seq.d_table, c.page_size, norm_fusion(m, l, fused_norm));
     }
     head_logits(m, T, logits);
     seq.len = total;
@@ -462,7 +484,7 @@ std::vector<int> model_mixed_batch(Model& m, PagedKVCache& c, const std::vector<
                             m.d_inv_freq, T, c.k_pool[static_cast<size_t>(l)], c.v_pool[static_cast<size_t>(l)], parts,
                             cu, c.page_size, a, s.d_tile_map, static_cast<int>(tile_map.size() / 2), decodes,
                             s.d_tables + static_cast<size_t>(Bp) * s.max_pages, s.d_start + Bp, max_decode_keys,
-                            l == 0 ? s.ev_inputs : nullptr);
+                            l == 0 ? s.ev_inputs : nullptr, norm_fusion(m, l, s.fused_norm));
         if (l == 0 && s.trace) {
             CUDA_CHECK(cudaEventRecord(s.ev_t_layer0, nullptr));
         }

@@ -35,6 +35,10 @@ struct CudaLlmEngineConfig {
     // a graph captured for its batch bucket (1, 2, 4, 8, 16) and split count. Off by default until
     // the Day 57 A/B.
     bool cuda_graphs = false;
+    // Fused residual + RMSNorm (Day 62, docs/fused-norm.md): in NeuroServe's own forward passes
+    // (batched and mixed prefill, prefill from a cached offset, graph decode), each residual add and
+    // the norm after it run as one kernel. Bit for bit the same results; off runs the engine's two.
+    bool fused_norm = true;
     // GPU memory manager (Day 58, docs/gpu-memory.md): freed pool memory above this is returned to
     // the driver at the next synchronization.
     std::size_t memory_release_threshold_bytes = std::size_t{64} << 20;
@@ -136,6 +140,12 @@ public:
     };
     void set_transfer_trace(bool on);  // also resets the totals
     TransferTrace transfer_trace() const;
+
+    // Switches the fused residual + RMSNorm (CudaLlmEngineConfig::fused_norm) for the passes that
+    // follow; captured decode graphs are dropped and captured again. From the thread that runs the
+    // steps.
+    void set_fused_norm(bool on);
+    bool fused_norm() const noexcept;
 
     // What startup measured and decided for the KV pool (Day 59, docs/gpu-memory.md).
     const core::VramBudget& vram_budget() const noexcept;  // mixed steps run as one forward pass (Day 53)

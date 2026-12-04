@@ -42,8 +42,11 @@ if(NS_ENABLE_CUDA)
         cuda/test_smoke.cpp
         cuda/test_device_info.cpp
         cuda/test_attention_varlen.cpp
-        cuda/test_argmax.cpp)
-    target_link_libraries(ns_cuda_tests PRIVATE neuroserve::cuda neuroserve::kernels GTest::gtest_main ns_warnings)
+        cuda/test_argmax.cpp
+        cuda/test_residual_rmsnorm.cu)
+    # cuda_engine::core: the fused residual + RMSNorm is compared with the engine's own two kernels.
+    target_link_libraries(ns_cuda_tests PRIVATE neuroserve::cuda neuroserve::kernels cuda_engine::core GTest::gtest_main
+                                                ns_warnings)
     gtest_discover_tests(ns_cuda_tests PROPERTIES LABELS "gpu")
 
     # ---- Integration tests (GPU + model weights + reference outputs) ----

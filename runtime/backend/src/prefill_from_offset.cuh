@@ -33,8 +33,10 @@ void attention_prefill_paged(const __half* q, const __half* k_pool, const __half
 // prefill is about to write into). Stream-ordered before the prefill's kernels.
 void copy_page(const Model& m, PagedKVCache& c, int from, int to);
 
+// fused_norm: each residual add fused with the norm after it (Day 62, docs/fused-norm.md); the
+// same results either way.
 void model_prefill_from(Model& m, PagedKVCache& c, Sequence& seq, const std::vector<int>& ids, int start,
-                        std::vector<float>& logits);
+                        std::vector<float>& logits, bool fused_norm);
 
 // ---- Batched prefill (Day 51, docs/prefill-attention.md) ----------------------------------------
 
@@ -80,6 +82,8 @@ struct PrefillBatchScratch {
     cudaEvent_t ev_entry = nullptr, ev_inputs = nullptr, ev_done = nullptr, ev_out = nullptr;
     // Optional timing of the overlap (set_transfer_trace): timestamps on both streams.
     bool trace = false;
+    // Each residual add fused with the norm after it (Day 62, docs/fused-norm.md).
+    bool fused_norm = true;
     cudaEvent_t ev_t_copy0 = nullptr, ev_t_compute0 = nullptr, ev_t_layer0 = nullptr;
     TransferTrace totals;
 };

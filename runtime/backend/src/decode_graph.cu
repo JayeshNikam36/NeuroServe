@@ -8,6 +8,7 @@
 #include "argmax.cuh"
 #include "attention_decode_fast.cuh"
 #include "embedding.cuh"
+#include "fused_norm.cuh"
 #include "kv_scatter.cuh"
 #include "linear.cuh"
 #include "residual_add.cuh"
@@ -32,11 +33,13 @@ double ms_between(Clock::time_point a, Clock::time_point b) {
 void layer_forward(cublasHandle_t handle, const LayerConfig& c, const LayerWeights& w, LayerScratch& s, __half* x,
                    const int* d_pos, const int* d_tables, const int* d_lens, float* d_ws, const float* d_inv_freq,
                    int n, __half* k_pool, __half* v_pool, int max_pages, int page_size, int splits,
-                   cudaStream_t stream) {
+                   cudaStream_t stream, const NormFusion& nf) {
     const int qdim = c.n_heads * c.head_dim, kvdim = c.n_kv_heads * c.head_dim;
     const size_t n_hidden = static_cast<size_t>(n) * c.hidden;
 
-    rmsnorm(x, w.attn_norm, s.norm, n, c.hidden, c.eps, stream);
+    if (!nf.normed_in) {
+        rmsnorm(x, w.attn_norm, s.norm, n, c.hidden, c.eps, stream);
+    }
     linear(handle, s.norm, w.wq, s.q, n, c.hidden, qdim, stream);
     linear(handle, s.norm, w.wk, s.k, n, c.hidden, kvdim, stream);
     linear(handle, s.norm, w.wv, s.v, n, c.hidden, kvdim, stream);
@@ -49,14 +52,22 @@ void layer_forward(cublasHandle_t handle, const LayerConfig& c, const LayerWeigh
                           c.n_kv_heads, c.head_dim, splits, stream);
 
     linear(handle, s.attn, w.wo, s.proj, n, qdim, c.hidden, stream);
-    residual_add(x, s.proj, x, n_hidden, stream);
-
-    rmsnorm(x, w.mlp_norm, s.norm, n, c.hidden, c.eps, stream);
+    if (nf.on) {
+        neuroserve::kernels::residual_rmsnorm(x, s.proj, w.mlp_norm, s.norm, n, c.hidden, c.eps, stream);
+    } else {
+        residual_add(x, s.proj, x, n_hidden, stream);
+        rmsnorm(x, w.mlp_norm, s.norm, n, c.hidden, c.eps, stream);
+    }
     linear(handle, s.norm, w.w_gate, s.gate, n, c.hidden, c.inter, stream);
     linear(handle, s.norm, w.w_up, s.up, n, c.hidden, c.inter, stream);
     swiglu(s.gate, s.up, s.act, static_cast<size_t>(n) * c.inter, stream);
     linear(handle, s.act, w.w_down, s.proj, n, c.inter, c.hidden, stream);
-    residual_add(x, s.proj, x, n_hidden, stream);
+    if (nf.next_norm != nullptr) {  // the next layer's attention norm, or the final norm, fused
+        neuroserve::kernels::residual_rmsnorm(x, s.proj, nf.next_norm, nf.next_out ? nf.next_out : s.norm, n,
+                                              c.hidden, c.eps, stream);
+    } else {
+        residual_add(x, s.proj, x, n_hidden, stream);
+    }
 }
 
 }  // namespace
@@ -147,13 +158,28 @@ void DecodeGraphs::enqueue(int bucket, int splits) {
     for (int l = 0; l < m_.n_layers; ++l) {
         layer_forward(handle_, m_.cfg, m_.layers[static_cast<size_t>(l)], m_.scratch, m_.d_x, d_pos, d_tables, d_lens,
                       d_ws_, m_.d_inv_freq, bucket, c_.k_pool[static_cast<size_t>(l)],
-                      c_.v_pool[static_cast<size_t>(l)], max_pages_, c_.page_size, splits, stream_);
+                      c_.v_pool[static_cast<size_t>(l)], max_pages_, c_.page_size, splits, stream_,
+                      norm_fusion(m_, l, fused_norm_, d_normed_));
     }
-    rmsnorm(m_.d_x, m_.final_norm, d_normed_, bucket, H, m_.cfg.eps, stream_);
+    if (!norm_fusion(m_, m_.n_layers - 1, fused_norm_, d_normed_).on) {  // fused: the last layer wrote it
+        rmsnorm(m_.d_x, m_.final_norm, d_normed_, bucket, H, m_.cfg.eps, stream_);
+    }
     linear(handle_, d_normed_, m_.embed, d_logits_, bucket, H, m_.vocab, stream_);
     argmax_rows(d_logits_, d_next_, bucket, m_.vocab, stream_);
     CUDA_CHECK(cudaMemcpyAsync(h_next_, d_next_, static_cast<size_t>(bucket) * sizeof(int), cudaMemcpyDeviceToHost,
                                stream_));
+}
+
+void DecodeGraphs::set_fused_norm(bool on) {
+    if (on == fused_norm_) {
+        return;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));  // no replay of a graph about to go is still queued
+    for (auto& [key, exec] : execs_) {
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+    }
+    execs_.clear();
+    fused_norm_ = on;
 }
 
 cudaGraphExec_t DecodeGraphs::graph_for(int bucket, int splits) {

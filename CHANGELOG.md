@@ -37,6 +37,14 @@ before 1.0, minor versions may change the API.
   (`neuroserve::kernels::argmax_first_rows`), so B tokens come back instead of B rows of logits
   (2 MiB for 8 sequences). `set_transfer_trace()` / `transfer_trace()` measure the overlap with
   CUDA events on both streams.
+- Fused residual + RMSNorm (docs/fused-norm.md): `neuroserve::kernels::residual_rmsnorm` adds a
+  block's output to the residual stream and normalises it in one kernel, bit for bit the engine's
+  `residual_add` + `rmsnorm`; each layer's two residual adds are fused with the MLP norm and the
+  next layer's attention norm (the final norm in graph decode), in batched and mixed prefill,
+  prefill from a cached offset and graph decode. `CudaLlmEngineConfig::fused_norm` (on),
+  `set_fused_norm()`; `ns_fused_norm_bench` for the A/B: the kernel takes about half the time of
+  the engine's two (5.8 against 12.2 us at one row, 18.5 against 38.9 at 1,024); end to end no
+  measurable change (decode steps and a 4 x 512 batched prefill within ±1.3%, noise).
 - `ns_alloc_bench` (benchmarks/alloc): host latency of GPU allocations and frees through
   cudaMalloc/cudaFree, a raw memory pool and `GpuMemoryManager`, for block tables, scratch and large
   buffers, with the GPU idle and busy; interleaved rounds, latency distributions. Measured: freeing a
