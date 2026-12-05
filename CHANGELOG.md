@@ -45,6 +45,14 @@ before 1.0, minor versions may change the API.
   `set_fused_norm()`; `ns_fused_norm_bench` for the A/B: the kernel takes about half the time of
   the engine's two (5.8 against 12.2 us at one row, 18.5 against 38.9 at 1,024); end to end no
   measurable change (decode steps and a 4 x 512 batched prefill within ±1.3%, noise).
+- Nsight Compute reports of the attention kernels (docs/profiles/README.md):
+  `scripts/ncu_profile.sh` profiles decode attention (`attention_decode_fast`) and prefill
+  attention (`attention_prefill_varlen_tiled`) at six shapes with `ncu --set full` through
+  `ns_kernel_profile`, keeps each report and its details page in `docs/profiles`, and
+  `scripts/ncu_summary.py` tabulates throughput, occupancy and warp stalls. Findings: decode
+  attention runs at 88-93% of peak DRAM bandwidth (bandwidth-bound; only a smaller KV format would
+  help); prefill attention is latency-bound at 17% occupancy (shared memory) with the tensor pipe
+  10% busy and DRAM idle (room for a register-resident softmax and asynchronous K/V loads).
 - `ns_alloc_bench` (benchmarks/alloc): host latency of GPU allocations and frees through
   cudaMalloc/cudaFree, a raw memory pool and `GpuMemoryManager`, for block tables, scratch and large
   buffers, with the GPU idle and busy; interleaved rounds, latency distributions. Measured: freeing a

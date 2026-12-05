@@ -119,3 +119,9 @@ Decode-only steps in `mixed`, by batch size:
 - **The two tools agree.** `ns.decode` under `nsys` (median 16.3 ms over 1,080 calls) matches the
   step profile's decode time; profiling under `nsys` moved the split by under two points.
 
+## Nsight Compute (Day 63)
+
+Per-kernel counters (memory throughput, occupancy, warp stall reasons) of the decode and prefill
+attention kernels: `bash scripts/dev.sh bash scripts/ncu_profile.sh`, reports and analysis in
+[docs/profiles](profiles/README.md). Unlike Nsight Systems (above), Nsight Compute works under
+WSL2 once the GPU performance counters are allowed on Windows.
