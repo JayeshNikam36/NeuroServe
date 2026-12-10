@@ -1,0 +1,49 @@
+# Day 64: NeuroServe against its earlier versions and vLLM (docs/comparison.md).
+#   uv run --no-project --python 3.12 --with httpx --with nvidia-ml-py --with pyyaml \
+#       python python/neuroserve/bench/systems.py --plan benchmarks/systems/day64.yaml \
+#       --out-dir benchmarks/results/raw/systems-day64
+# NeuroServe systems run their tree's configs/dev.yaml (KV cache fixed at 2,048 pages = 1 GiB,
+# max_batch 8, 512 tokens per step, FCFS, prefix caching off) with the overrides below; roots are
+# relative to this repository (the tags are git worktrees beside it, built in the dev container).
+# vLLM gets the same limits and the same weights (scripts/export_safetensors.py), plus one run
+# with its own defaults. Its requests ask for temperature 0 (greedy, as NeuroServe decodes), and
+# FlashInfer's sampler is off: it compiles CUDA at first use and WSL has no nvcc outside the
+# dev container.
+reference: main
+model: llama-3.2-1b-instruct
+profiles: [short, mixed, long_prompt]
+
+systems:
+  - name: v0.1.0                  # end of Phase 2: the scheduler, before KV-cache work
+    kind: neuroserve
+    root: ../NeuroServe-v0.1.0
+  - name: v0.1.5-kv               # end of Phase 3: before the GPU optimizations
+    kind: neuroserve
+    root: ../NeuroServe-v0.1.5-kv
+  - name: main                    # today: every Phase 4 optimization at its default
+    kind: neuroserve
+  - name: main-no-cuda-graphs     # Days 56-57 off: eager decode
+    kind: neuroserve
+    engine: {cuda_graphs: false}
+  - name: main-no-mixed-steps     # Day 53 off: prefill and decode in separate passes
+    kind: neuroserve
+    engine: {mixed_steps: false}
+  - name: main-chunked-256        # Day 52 on (off by default): prompts prefilled 256 tokens at a time
+    kind: neuroserve
+    engine: {prefill_chunk_tokens: 256}
+  - name: vllm-matched            # vLLM 0.32.0 with NeuroServe's limits
+    kind: vllm
+    command: [~/venvs/vllm-0.32/bin/vllm, serve, ~/models/llama-3.2-1b-instruct-fp16-hf,
+              --served-model-name, llama-3.2-1b-instruct, --dtype, float16,
+              --host, 127.0.0.1, --port, "{port}", --max-model-len, "1024",
+              --max-num-seqs, "8", --max-num-batched-tokens, "512",
+              --no-enable-prefix-caching, --kv-cache-memory-bytes, "1073741824",
+              --gpu-memory-utilization, "0.78"]   # only vLLM's startup check here: Windows holds ~1 GiB
+    env: {HF_HUB_OFFLINE: 1, VLLM_NO_USAGE_STATS: 1, VLLM_USE_FLASHINFER_SAMPLER: 0}
+  - name: vllm-defaults           # vLLM 0.32.0 as it ships (batch and KV cache sized by itself)
+    kind: vllm
+    command: [~/venvs/vllm-0.32/bin/vllm, serve, ~/models/llama-3.2-1b-instruct-fp16-hf,
+              --served-model-name, llama-3.2-1b-instruct, --dtype, float16,
+              --host, 127.0.0.1, --port, "{port}", --max-model-len, "1024",
+              --gpu-memory-utilization, "0.78"]   # 0.92 by default; ~4.95 of 6 GiB are free under Windows
+    env: {HF_HUB_OFFLINE: 1, VLLM_NO_USAGE_STATS: 1, VLLM_USE_FLASHINFER_SAMPLER: 0}
