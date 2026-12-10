@@ -53,6 +53,16 @@ before 1.0, minor versions may change the API.
   attention runs at 88-93% of peak DRAM bandwidth (bandwidth-bound; only a smaller KV format would
   help); prefill attention is latency-bound at 17% occupancy (shared memory) with the tensor pipe
   10% busy and DRAM idle (room for a register-resident softmax and asynchronous K/V loads).
+- Servers comparison (docs/comparison.md): `python/neuroserve/bench/systems.py` starts and stops
+  whole servers one at a time (NeuroServe tags in git worktrees, today's build with one
+  optimization off at a time, vLLM) and runs the same seeded schedules against each, measured on
+  the client (TTFT, TPOT, e2e, tokens/s), in a balanced order over rounds;
+  `benchmarks/systems/day64.yaml` is the Day 64 plan. `scripts/export_safetensors.py` writes the
+  engine's weights as a safetensors checkpoint, so vLLM serves the same bytes. Results
+  (benchmarks/results/day64-systems.md): Phase 4 cut time per output token 11-15% and the TTFT
+  tail 53-65% against v0.1.5-kv, mixed steps the largest single win; vLLM 0.32.0 decodes 4-5%
+  faster per token, has a longer TTFT tail at NeuroServe's limits and a shorter one at its own
+  defaults (no batch cap of 8); throughput equal everywhere at these loads.
 - `ns_alloc_bench` (benchmarks/alloc): host latency of GPU allocations and frees through
   cudaMalloc/cudaFree, a raw memory pool and `GpuMemoryManager`, for block tables, scratch and large
   buffers, with the GPU idle and busy; interleaved rounds, latency distributions. Measured: freeing a
