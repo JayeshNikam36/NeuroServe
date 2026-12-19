@@ -16,7 +16,36 @@ built on top of [cuda-llm-engine](https://github.com/JayeshNikam36/cuda-llm-engi
 a from-scratch C++/CUDA inference engine for Llama-3.2-1B with a paged KV cache
 and split-KV decode attention.
 
-## Results (v0.1)
+## Results (v0.2)
+
+v0.2.0 against v0.1.5-kv and vLLM 0.32.0 on an RTX 4050 Laptop GPU (Llama 3.2 1B, FP16, the same
+weights for both servers): one server at a time, the same seeded workloads, 3 order-balanced
+rounds, measured on the client. Medians in ms; vLLM with NeuroServe's limits (8 sequences, 512
+tokens per step, 1 GiB of KV cache).
+
+| Profile | Server | TTFT P50 | TTFT P95 | time per output token | e2e P95 |
+| --- | --- | --- | --- | --- | --- |
+| `short` | v0.1.5-kv | 68 | 518 | 16.5 | 1,588 |
+| `short` | **v0.2.0** | 61 | **181** | **14.7** | **1,100** |
+| `short` | vLLM 0.32.0 | 78 | 303 | 14.2 | 1,270 |
+| `mixed` | v0.1.5-kv | 147 | 965 | 16.8 | 6,783 |
+| `mixed` | **v0.2.0** | 76 | **417** | **15.1** | **5,969** |
+| `mixed` | vLLM 0.32.0 | 101 | 554 | 14.5 | 5,823 |
+| `long_prompt` | v0.1.5-kv | 396 | 1,708 | 18.4 | 4,287 |
+| `long_prompt` | **v0.2.0** | 111 | **796** | **15.7** | **2,776** |
+| `long_prompt` | vLLM 0.32.0 | 138 | 864 | 14.9 | 2,760 |
+
+- **Phase 4 cut the time per output token 11-15% and the TTFT tail 53-65%.** Mixed steps
+  (prefill and decode in one pass) are the largest single win; CUDA Graph decode adds 4% per token.
+- **Against vLLM with the same limits**, NeuroServe gets the first token out sooner on every
+  profile; vLLM is 4-5% faster per token. At its own defaults (no cap of 8 sequences) vLLM has the
+  shorter tail under the heavier profiles.
+- Every optimization and what it measured, null results and losses included:
+  [docs/optimization_log.md](docs/optimization_log.md). Full comparison:
+  [docs/comparison.md](docs/comparison.md); release notes:
+  [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md).
+
+### v0.1: scheduling policies (Day 24)
 
 First policy comparison on an RTX 4050 Laptop GPU (Llama 3.2 1B, FP16, `max_batch` 8): medians
 over 6 measured rounds of 120 requests, paired and order-balanced, with GPU clocks recorded.
@@ -153,7 +182,7 @@ bash scripts/dev.sh --build bash scripts/release_check.sh
 | Release | Scope |
 | --- | --- |
 | v0.1 (released) | OpenAI-compatible streaming server, pluggable scheduling policies, latency percentiles |
-| v0.2 | Varlen and chunked prefill, CUDA Graphs, GPU memory pools — each A/B measured |
+| v0.2 (released) | Varlen and chunked prefill, CUDA Graphs, GPU memory pools — each A/B measured |
 | v0.3 | Live observability dashboard |
 | v1.0 | Benchmarks vs vLLM / TensorRT-LLM, technical report, Docker release |
 

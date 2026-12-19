@@ -3,7 +3,10 @@
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0, minor versions may change the API.
 
-## [Unreleased] — Phase 4: GPU optimization
+## [0.2.0] — Phase 4: GPU optimization (tag `v0.2.0`)
+
+Every optimization A/B-measured under the benchmark protocol: docs/optimization_log.md. Release
+notes: docs/releases/v0.2.0.md; phase note: docs/phases/phase-4.md.
 
 ### Added
 - Step profile: the engine thread times every step's phases (housekeeping, scheduling,
