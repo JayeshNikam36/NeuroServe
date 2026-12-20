@@ -3,6 +3,19 @@
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0, minor versions may change the API.
 
+## [Unreleased] — Phase 5: dashboard
+
+### Added
+
+- Telemetry (docs/telemetry.md): `neuroserve::core::Telemetry`, a lock-free single-producer ring
+  per producer (`SpscRing`, `TelemetryProducer`: `emit()` never blocks, a full ring drops and
+  counts) and a collector thread that drains them once per interval into windows (steps, tokens,
+  finished requests, per-window latency percentiles, gauges) and cumulative totals. The engine
+  loop reports every step, token gap and finished request (`EngineLoopOptions::telemetry`, on;
+  `EngineLoop::telemetry()`). `ns_telemetry_bench` measures emit() and throughput on against off:
+  -0.06% throughput with telemetry on (worst round -0.15%; target under 2%), 0 of 41,484 events
+  dropped, 6.3 ns per emit().
+
 ## [0.2.0] — Phase 4: GPU optimization (tag `v0.2.0`)
 
 Every optimization A/B-measured under the benchmark protocol: docs/optimization_log.md. Release

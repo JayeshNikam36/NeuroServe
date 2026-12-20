@@ -20,6 +20,7 @@
 #include "neuroserve/core/decision_log.hpp"
 #include "neuroserve/core/inference_backend.hpp"
 #include "neuroserve/core/latency_histogram.hpp"
+#include "neuroserve/core/telemetry.hpp"
 #include "neuroserve/core/request.hpp"
 #include "neuroserve/core/scheduler.hpp"
 
@@ -177,6 +178,10 @@ struct EngineLoopOptions {
     std::function<void(const StepStats&)> on_step{};
     // Steps whose records step_profile() keeps (the newest); 0 keeps only the totals.
     int step_profile_capacity = 8192;
+    // Telemetry (Day 66, docs/telemetry.md): the engine thread reports every step, every gap
+    // between tokens and every finished request into a lock-free ring; a collector thread drains it
+    // once per interval into windows (telemetry()). enabled = false: no collector, no events.
+    TelemetryOptions telemetry{};
 };
 
 // Latency of completed requests (queue, TTFT, e2e: one sample per request) and of every gap
@@ -274,6 +279,10 @@ public:
     // Thread-safe. Starts a new profile: totals to zero, records dropped.
     void reset_step_profile();
 
+    // Thread-safe. The telemetry's windows and totals as of its last interval; collect_now drains
+    // the engine's ring and closes a window first (tests, and readers that cannot wait an interval).
+    TelemetrySnapshot telemetry(bool collect_now = false) const;
+
 private:
     struct Entry;
     using EntryPtr = std::unique_ptr<Entry>;
@@ -362,6 +371,13 @@ private:
     std::size_t profile_next_ = 0;  // where the next record goes once the ring is full
     double step_prefill_ms_ = 0.0;  // engine thread only: this step's backend prefill calls
     double step_decode_ms_ = 0.0;   // engine thread only: this step's backend decode call
+
+    // Telemetry: the collector, and the engine thread's producer (null when disabled). emit()
+    // only from the engine thread: the ring has one producer.
+    std::unique_ptr<Telemetry> telemetry_;
+    std::shared_ptr<TelemetryProducer> producer_;
+    void emit_request_done(const Entry& entry, TelemetryEvent::Outcome outcome, double queue_ms, double ttft_ms,
+                           double e2e_ms, std::size_t generated) noexcept;
 
     std::mutex join_mu_;
     std::thread thread_;  // last member: started after everything above is initialised
