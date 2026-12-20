@@ -581,8 +581,8 @@ its tests passing, zero sanitizer errors and at least one test run. The summary,
 
 The server config's `engine.prefix_caching` (default off) and `engine.kv_admission`
 (`on-demand` or `worst-case`) choose the behaviour these numbers describe. The counters are
-cumulative since the engine started. Exporting them to a telemetry backend comes with the metrics
-endpoint in Phase 4; until then this is where they are read.
+cumulative since the engine started. Exporting them comes with the metrics endpoint (Day 67,
+over the telemetry of docs/telemetry.md); until then this is where they are read.
 
 ## Invariants
 

@@ -12,7 +12,8 @@ add_library(neuroserve_core
     core/src/kv_prefix_hash.cpp
     core/src/kv_memory.cpp
     core/src/memory_ledger.cpp
-    core/src/vram_budget.cpp)
+    core/src/vram_budget.cpp
+    core/src/telemetry.cpp)
 add_library(neuroserve::core ALIAS neuroserve_core)
 
 target_include_directories(neuroserve_core

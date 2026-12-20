@@ -203,16 +203,56 @@ EngineLoop::EngineLoop(InferenceBackend& backend, EngineLoopOptions options,
     }
     mixed_ = options_.mixed_steps && backend.supports_mixed_steps();
     policy_name_ = std::string(policy_->name());
+    telemetry_ = std::make_unique<Telemetry>(options_.telemetry, [this] {
+        TelemetryGauges g;  // on the collector thread, once per interval
+        std::lock_guard lock(mu_);
+        g.pending = static_cast<std::int64_t>(pending_.size());
+        g.active = static_cast<std::int64_t>(stats_.active);
+        g.kv_total_pages = kv_snapshot_.total_pages;
+        g.kv_used_pages = kv_snapshot_.total_pages - kv_snapshot_.free_pages;
+        return g;
+    });
+    producer_ = telemetry_->make_producer("engine");
     log::write(log::Level::kInfo, kLogger, "engine loop started",
                {{"backend", std::string(backend.name())}, {"policy", std::string(policy_->name())},
                 {"max_batch", options_.max_batch}, {"max_batch_tokens", options_.max_batch_tokens},
                 {"kv_admission", std::string(admission_name(options_.admission))},
                 {"prefill_chunk_tokens", chunk_tokens_}, {"mixed_steps", mixed_},
-                {"total_pages", total_pages_}, {"page_size_tokens", page_size_}});
+                {"total_pages", total_pages_}, {"page_size_tokens", page_size_},
+                {"telemetry", options_.telemetry.enabled}, {"telemetry_interval_ms", options_.telemetry.interval_ms}});
     thread_ = std::thread([this] { run(); });
 }
 
-EngineLoop::~EngineLoop() { stop(); }
+EngineLoop::~EngineLoop() {
+    stop();
+    if (telemetry_) {
+        telemetry_->stop();  // before the members its gauges read go away
+    }
+}
+
+TelemetrySnapshot EngineLoop::telemetry(bool collect_now) const {
+    if (collect_now) {
+        telemetry_->collect();
+    }
+    return telemetry_->snapshot();
+}
+
+void EngineLoop::emit_request_done(const Entry& entry, TelemetryEvent::Outcome outcome, double queue_ms,
+                                   double ttft_ms, double e2e_ms, std::size_t generated) noexcept {
+    if (!producer_) {
+        return;
+    }
+    TelemetryEvent e;
+    e.kind = TelemetryEvent::Kind::kRequestDone;
+    e.outcome = outcome;
+    e.d0 = queue_ms;
+    e.d1 = ttft_ms;
+    e.d2 = e2e_ms;
+    e.i0 = static_cast<std::int32_t>(entry.params.prompt.size());
+    e.i1 = static_cast<std::int32_t>(generated);
+    e.at_ms = telemetry_->now_ms();
+    producer_->emit(e);
+}
 
 int EngineLoop::pages_for_tokens(long long tokens) const noexcept {
     return static_cast<int>((tokens + page_size_ - 1) / page_size_);
@@ -539,6 +579,18 @@ void EngineLoop::loop() {
         timing.prefill_requests = static_cast<int>(step.prefill_requests);
         timing.prefill_tokens = step.prefill_tokens;
         timing.decode_batch = step.decode_tokens;
+        if (producer_ && (timing.prefill_requests > 0 || timing.decode_batch > 0)) {
+            TelemetryEvent e;  // the step, as the profile records it
+            e.kind = TelemetryEvent::Kind::kStep;
+            e.d0 = timing.total_ms;
+            e.d1 = timing.prefill_ms;
+            e.d2 = timing.decode_ms;
+            e.i0 = timing.prefill_tokens;
+            e.i1 = timing.decode_batch;
+            e.i2 = timing.prefill_requests;
+            e.at_ms = telemetry_->now_ms();
+            producer_->emit(e);
+        }
         std::lock_guard lock(mu_);
         stats_.active = active_.size();
         record_step_locked(waited_from, started, timing);
@@ -1069,6 +1121,13 @@ bool EngineLoop::append_token(Entry& entry, TokenId token) {
             entry.itl_sum_ms += gap;
             entry.itl_max_ms = std::max(entry.itl_max_ms, gap);
             itl_samples_.push_back(gap);
+            if (producer_) {
+                TelemetryEvent e;
+                e.kind = TelemetryEvent::Kind::kTokenGap;
+                e.d0 = gap;
+                e.at_ms = telemetry_->now_ms();
+                producer_->emit(e);
+            }
         }
         entry.last_token_at = now;
         entry.timed_tokens = entry.tokens.size();
@@ -1161,6 +1220,8 @@ void EngineLoop::complete(EntryPtr entry) noexcept {
         result.itl_ms = entry->itl_sum_ms / static_cast<double>(entry->timed_tokens - 1);
         result.max_itl_ms = entry->itl_max_ms;
     }
+    emit_request_done(*entry, TelemetryEvent::Outcome::kCompleted, result.queue_ms, result.ttft_ms, result.e2e_ms,
+                      entry->tokens.size());
     result.tokens = std::move(entry->tokens);
 
     log::write(log::Level::kInfo, kLogger, "request completed",
@@ -1185,6 +1246,7 @@ void EngineLoop::complete(EntryPtr entry) noexcept {
 void EngineLoop::fail(EntryPtr entry, std::exception_ptr error) noexcept {
     release(*entry);
     entry->request.transition_to(RequestState::kFailed);
+    emit_request_done(*entry, TelemetryEvent::Outcome::kFailed, 0.0, 0.0, 0.0, entry->tokens.size());
     log::write(log::Level::kError, kLogger, "request failed",
                {{"engine_request_id", entry->request.id()}, {"request_id", entry->params.client_request_id},
                 {"error", describe(error)}});
@@ -1198,6 +1260,7 @@ void EngineLoop::fail(EntryPtr entry, std::exception_ptr error) noexcept {
 
 void EngineLoop::reject(Entry& entry, std::exception_ptr error) noexcept {
     entry.request.transition_to(RequestState::kRejected);  // never admitted: no sequence, no pages
+    emit_request_done(entry, TelemetryEvent::Outcome::kRejected, 0.0, 0.0, 0.0, 0);
     {
         std::lock_guard lock(mu_);
         ++stats_.timed_out;
@@ -1209,6 +1272,7 @@ void EngineLoop::reject(Entry& entry, std::exception_ptr error) noexcept {
 void EngineLoop::cancel(Entry& entry, std::exception_ptr error) noexcept {
     release(entry);
     entry.request.transition_to(RequestState::kCancelled);
+    emit_request_done(entry, TelemetryEvent::Outcome::kCancelled, 0.0, 0.0, 0.0, entry.tokens.size());
     {
         std::lock_guard lock(mu_);
         ++stats_.cancelled;

@@ -73,6 +73,7 @@ if(NS_ENABLE_CUDA)
     add_subdirectory(benchmarks/decode_graph)
     add_subdirectory(benchmarks/alloc)
     add_subdirectory(benchmarks/fused_norm)
+    add_subdirectory(benchmarks/telemetry)
 
     if(NS_BUILD_PYTHON)
         add_subdirectory(bindings)
